@@ -10,9 +10,13 @@
 - 无障碍通道（TalkBack 语音）不在可捕获白名单内，一期不做。
 - PC 端只做播放，一期不做虚拟声卡。
 
+## 后续计划
+
+见 `docs/roadmap.md`。概要：M2 音频质量（变速重采样、弱网 Opus）、M3 PC 端形态（托盘、热键，开机自启不做）、M4 画面与声音一起投到 PC、M5 通用协议推送（先 DLNA，再评估 Cast 与 AirPlay）。
+
 ## 目录
 
-- `docs/` 协议与设计文档
+- `docs/` 协议、路线图与设计文档
 - `pc/` Windows 端（.NET + WASAPI）
 - `android/` Android 端（Kotlin）
 
