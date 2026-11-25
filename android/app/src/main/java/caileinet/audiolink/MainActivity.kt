@@ -153,6 +153,13 @@ class MainActivity : Activity() {
             setOnClickListener { checkBackgroundSettings() }
         })
 
+        root.addView(Button(this).apply {
+            text = "复制上次日志"
+            textSize = 16f
+            minHeight = dp(52)
+            setOnClickListener { copyPreviousLog() }
+        })
+
         root.addView(TextView(this).apply {
             text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。点停止会恢复音量，并把本次日志复制到剪贴板。"
             textSize = 14f
@@ -300,6 +307,24 @@ class MainActivity : Activity() {
                 .show()
         }
         statusView.announceForAccessibility(setupView.text)
+    }
+
+    private fun copyPreviousLog() {
+        val item = Logger.readLatestPrevious(this)
+        if (item == null) {
+            statusView.announceForAccessibility("没有找到上一次的日志")
+            showTip("没有找到带内容的历史日志。历史日志只在应用被系统停止、没有手动点停止时才会保留。")
+            return
+        }
+        val (name, text) = item
+        try {
+            getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("PhoneAudioLink 历史日志", text))
+            statusView.announceForAccessibility("已复制上次日志 $name，共 ${text.length} 个字符")
+        } catch (e: Exception) {
+            Logger.e("Activity", "复制历史日志失败", e)
+            showTip("复制失败，日志文件在应用私有目录 files/logs/$name")
+        }
     }
 
     private fun openAppDetails() {

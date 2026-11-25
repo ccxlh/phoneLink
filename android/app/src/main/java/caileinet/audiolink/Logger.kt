@@ -80,4 +80,26 @@ object Logger {
     }
 
     fun path(): String = file?.absolutePath ?: ""
+
+    /** 读取最近一次不是当前会话、且有内容的日志文件，返回 文件名 to 内容 */
+    fun readLatestPrevious(ctx: Context): Pair<String, String>? {
+        synchronized(lock) {
+            val dir = File(ctx.filesDir, DIR)
+            if (!dir.exists()) return null
+            val currentName = file?.name
+            val files = dir.listFiles { f ->
+                f.isFile && f.name.startsWith("session-") && f.name.endsWith(".log")
+            } ?: return null
+            for (f in files.sortedByDescending { it.name }) {
+                if (f.name == currentName) continue
+                val text = try {
+                    f.readText()
+                } catch (_: Exception) {
+                    ""
+                }
+                if (text.isNotBlank()) return f.name to text
+            }
+            return null
+        }
+    }
 }

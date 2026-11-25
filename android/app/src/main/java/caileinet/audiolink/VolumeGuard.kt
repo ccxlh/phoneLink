@@ -70,7 +70,7 @@ object VolumeGuard {
         editor.commit()
     }
 
-    /** @return 恢复到的音量，未做恢复返回 -1 */
+    /** @return 恢复到的音量，未做恢复返回 -1。写入未生效时保留标记，等下次重试 */
     fun restore(ctx: Context, reason: String): Int {
         val p = prefs(ctx)
         if (!p.getBoolean(KEY_MUTED, false)) return -1
@@ -79,25 +79,27 @@ object VolumeGuard {
             val original = p.getInt(KEY_ORIGINAL, 0)
             val max = p.getInt(KEY_MAX, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
             val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            val valid = original in 1..max
             if (current != 0) {
-                Logger.w("Volume", "恢复跳过：当前已是 $current，用户手动改过。原因 $reason")
+                Logger.w("Volume", "恢复跳过：当前已是 $current，判定用户手动改过，清除标记。原因 $reason")
                 clearFlag(ctx)
                 return -1
             }
-            if (!valid) {
-                Logger.w("Volume", "恢复跳过：记录的原值 $original 不合法（上限 $max）。原因 $reason")
-                clearFlag(ctx)
+            if (original !in 1..max) {
+                Logger.w("Volume", "恢复跳过：记录的原值 $original 不合法（上限 $max），保留标记。原因 $reason")
                 return -1
             }
             am.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
             val readback = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            Logger.i("Volume", "恢复：设置 $original/$max，回读 $readback。原因 $reason")
-            clearFlag(ctx)
-            readback
+            if (readback == original) {
+                Logger.i("Volume", "恢复成功：设置 $original/$max，回读 $readback。原因 $reason")
+                clearFlag(ctx)
+                readback
+            } else {
+                Logger.w("Volume", "恢复未生效：想设 $original/$max，回读 $readback，保留标记等下次重试。原因 $reason")
+                -1
+            }
         } catch (e: Exception) {
-            Logger.e("Volume", "恢复异常", e)
-            clearFlag(ctx)
+            Logger.e("Volume", "恢复异常，保留标记等下次重试。原因 $reason", e)
             -1
         }
     }

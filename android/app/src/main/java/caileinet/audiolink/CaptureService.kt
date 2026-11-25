@@ -36,6 +36,7 @@ class CaptureService : Service() {
         const val EXTRA_MUTE = "mute"
 
         const val ACTION_STOP = "caileinet.audiolink.STOP"
+        const val EXTRA_STOP_REASON = "stopReason"
         const val CHANNEL_ID = "capture"
         const val NOTIF_ID = 1001
 
@@ -87,7 +88,8 @@ class CaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopAll("用户停止")
+            val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "用户停止"
+            stopAll(reason)
             return START_NOT_STICKY
         }
 
@@ -292,7 +294,6 @@ class CaptureService : Service() {
         Logger.i("Service", "停止：$reason")
 
         handler.removeCallbacks(heartbeatTask)
-        AlarmScheduler.cancel(this)
         stopVolumeGuard()
 
         try {
@@ -327,6 +328,14 @@ class CaptureService : Service() {
 
         val restored = VolumeGuard.restore(this, reason)
         releaseLocks()
+
+        // 恢复成功才取消看门狗；没恢复成功就继续排队重试，避免音量永久停在 0
+        if (VolumeGuard.isMuted(this)) {
+            Logger.w("Service", "音量尚未恢复，保留看门狗继续重试")
+            AlarmScheduler.schedule(this)
+        } else {
+            AlarmScheduler.cancel(this)
+        }
 
         state = CaptureState.STOPPED
         status = "已停止：" + reason
