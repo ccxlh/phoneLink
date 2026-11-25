@@ -1,0 +1,43 @@
+# 构建产物
+build/
+.gradle/
+.gradle-codex/
+.kotlin/
+dist/
+out/
+obj/
+bin/
+*.apk
+*.aab
+*.exe
+*.dll
+*.so
+*.a
+*.class
+*.dex
+*.zip
+
+# 敏感文件
+keystore.properties
+local.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+.env
+id_rsa*
+
+# 工具与缓存
+tools/
+.idea/
+*.iml
+.vs/
+*.user
+
+# 操作系统
+Thumbs.db
+.DS_Store
+
+# 存档
+archive/
