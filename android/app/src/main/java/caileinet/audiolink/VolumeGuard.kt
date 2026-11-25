@@ -75,6 +75,7 @@ object VolumeGuard {
         val p = prefs(ctx)
         if (!p.getBoolean(KEY_MUTED, false)) return -1
         val am = audio(ctx)
+        val locked = isKeyguardLocked(ctx)
         return try {
             val original = p.getInt(KEY_ORIGINAL, 0)
             val max = p.getInt(KEY_MAX, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
@@ -91,17 +92,24 @@ object VolumeGuard {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
             val readback = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             if (readback == original) {
-                Logger.i("Volume", "恢复成功：设置 $original/$max，回读 $readback。原因 $reason")
+                Logger.i("Volume", "恢复成功：设置 $original/$max，回读 $readback，锁屏中=$locked。原因 $reason")
                 clearFlag(ctx)
                 readback
             } else {
-                Logger.w("Volume", "恢复未生效：想设 $original/$max，回读 $readback，保留标记等下次重试。原因 $reason")
+                Logger.w("Volume", "恢复未生效：想设 $original/$max，回读 $readback，锁屏中=$locked，保留标记等下次重试。原因 $reason")
                 -1
             }
         } catch (e: Exception) {
-            Logger.e("Volume", "恢复异常，保留标记等下次重试。原因 $reason", e)
+            Logger.e("Volume", "恢复异常，锁屏中=$locked，保留标记等下次重试。原因 $reason", e)
             -1
         }
+    }
+
+    private fun isKeyguardLocked(ctx: Context): Boolean = try {
+        val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+        km.isKeyguardLocked
+    } catch (_: Exception) {
+        false
     }
 
     private fun clearFlag(ctx: Context) {
