@@ -55,7 +55,7 @@ internal static class Program
         Log.I("Start", "等待手机连接……");
 
         var buffer = new JitterBuffer(SampleRate, Channels, BitsPerSample, 200);
-        _player = new SmoothPlayer(buffer, SampleRate, Channels, 60);
+        _player = new SmoothPlayer(buffer, SampleRate, Channels, 100);
         CreateOutput();
 
         using var udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
@@ -91,7 +91,7 @@ internal static class Program
                     var level = _player?.LevelMs ?? buffer.BufferedMs;
                     Log.I("State",
                         $"缓冲 {buffer.BufferedMs}ms 合计水位 {level:F0}ms 包 {_audioPackets} 丢 {_lostPackets} " +
-                        $"变速 {(_player?.Ratio ?? 1.0):F5} 欠载 {_player?.Underruns ?? 0} 溢出 {buffer.OverrunDrops} " +
+                        $"变速 {(_player?.Ratio ?? 1.0):F4} 估计 {(_player?.DriftEstimate ?? 1.0):F4} 欠载块 {_player?.UnderrunBlocks ?? 0} 溢出 {buffer.OverrunDrops} " +
                         $"输出 {_output?.PlaybackState} 重建 {_rebuildCount}");
                 }
             }

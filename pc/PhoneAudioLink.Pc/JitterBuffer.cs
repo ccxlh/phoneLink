@@ -4,7 +4,7 @@ using NAudio.Wave;
 namespace PhoneAudioLink.Pc;
 
 /// <summary>
-/// 抖动缓冲：只负责字节的存取与溢出保护，读取端不再做单样本丢插。
+/// 抖动缓冲：只负责字节的存取与溢出保护，读取端不在缓冲里做丢插。
 /// 变速与平滑由 SmoothPlayer 用相位插值完成。
 /// </summary>
 public sealed class JitterBuffer
@@ -16,7 +16,7 @@ public sealed class JitterBuffer
     private int _writePos;
     private int _count;
 
-    public int TargetMs { get; set; } = 60;
+    public int TargetMs { get; set; } = 100;
     public int MaxMs { get; }
     public int BytesPerMs { get; }
     public long OverrunDrops { get; private set; }
@@ -119,13 +119,13 @@ public sealed class JitterBuffer
 }
 
 /// <summary>
-/// 变速播放器：按缓冲水位用比例积分控制微调输出速率（最大 ±1.2%），
-/// 用相位线性插值连续变速，取代原来每 20 ms 丢或插一个样本的做法。
+/// 变速播放器：以输出帧数为名义时间统计输入速率，估计两端时钟差并把输出速率缓慢跟随，
+/// 用水位偏差做极缓慢修正；用相位线性插值取样，取代单样本丢插。
+/// 关键约束：比例变化限速，避免音高周期性起伏；数据不足时只输出能取到的部分，不越界推进相位。
 /// </summary>
 public sealed class SmoothPlayer : IWaveProvider
 {
     private const int PumpBytes = 3840; // 20 ms
-    private const int MaxPumpPerRead = 512;
 
     private readonly JitterBuffer _buffer;
     private readonly int _sampleRate;
@@ -134,30 +134,36 @@ public sealed class SmoothPlayer : IWaveProvider
     private readonly float[] _ring;
     private readonly int _ringSamples;
     private readonly byte[] _pump = new byte[PumpBytes];
-    private long _consumedFrames;
-    private long _outputFrames;
-    private long _lastWrittenFrames;
-    private long _lastOutputFrames;
 
     private int _readSample;
     private int _writeSample;
     private int _availSamples;
     private double _pos;
     private bool _primed;
+
     private double _slopeEma = 1.0;
+    private bool _slopeInit;
+    private long _outputFrames;
+    private long _lastWrittenFrames;
+    private long _lastOutputFrames;
     private bool _hasLevel;
+
     private double _ratio = 1.0;
 
     public int TargetMs;
-    public double MaxDeviation = 0.008;
-    public double Kp = 0.0035;
-    private const int SlopeWindowFrames = 48000; // 1 秒
-    private const double RatioSmoothing = 0.15;
-    private const double SlopeSmoothing = 0.4;
+    public double MaxDeviation = 0.005;
+    public double Kp = 0.0002;
+    public double Ki = 0.000015;
+    public double MaxRatioStep = 0.00002;
+
+    private const int SlopeWindowFrames = 144000; // 3 秒
+    private const double SlopeSmoothing = 0.05;
 
     public long Underruns { get; private set; }
+    public long UnderrunBlocks { get; private set; }
     public double Ratio => _ratio;
-    public double Slope => _slopeEma;
+    public double DriftEstimate => _slopeEma;
+    public int AvailSamplesNow => _availSamples;
 
     public WaveFormat WaveFormat { get; }
 
@@ -187,11 +193,11 @@ public sealed class SmoothPlayer : IWaveProvider
         _pos = 0;
         _primed = false;
         _slopeEma = 1.0;
-        _hasLevel = false;
-        _consumedFrames = 0;
+        _slopeInit = false;
         _outputFrames = 0;
         _lastWrittenFrames = 0;
         _lastOutputFrames = 0;
+        _hasLevel = false;
         _ratio = 1.0;
         for (var i = 0; i < _ring.Length; i++) _ring[i] = 0f;
     }
@@ -208,7 +214,7 @@ public sealed class SmoothPlayer : IWaveProvider
         var levelFrames = LevelFrames;
         var levelMs = levelFrames * 1000.0 / _sampleRate;
 
-        // 以输出帧数（名义时间）为基准，统计单位时间写入多少帧，即输入速率
+        // 以输出帧数为名义时间，统计单位时间实际写入多少帧，即输入速率
         _outputFrames += frames;
         if (!_hasLevel)
         {
@@ -223,8 +229,16 @@ public sealed class SmoothPlayer : IWaveProvider
             var deltaOutput = _outputFrames - _lastOutputFrames;
             if (deltaOutput > 0)
             {
-                var slope = (double)deltaWritten / deltaOutput;
-                _slopeEma += (slope - _slopeEma) * SlopeSmoothing;
+                var slope = Math.Clamp((double)deltaWritten / deltaOutput, 0.99, 1.01);
+                if (!_slopeInit)
+                {
+                    _slopeEma = slope;
+                    _slopeInit = true;
+                }
+                else
+                {
+                    _slopeEma += (slope - _slopeEma) * SlopeSmoothing;
+                }
             }
             _lastWrittenFrames = written;
             _lastOutputFrames = _outputFrames;
@@ -235,7 +249,6 @@ public sealed class SmoothPlayer : IWaveProvider
             if (levelMs >= TargetMs)
             {
                 _primed = true;
-                _slopeEma = 1.0;
                 _lastWrittenFrames = _buffer.TotalWrittenBytes / 4;
                 _lastOutputFrames = _outputFrames;
             }
@@ -248,21 +261,13 @@ public sealed class SmoothPlayer : IWaveProvider
 
         var err = Math.Clamp((levelMs - TargetMs) / Math.Max(1.0, TargetMs), -1.0, 1.0);
         var targetRatio = Math.Clamp(_slopeEma + err * Kp, 1 - MaxDeviation, 1 + MaxDeviation);
-        _ratio += (targetRatio - _ratio) * RatioSmoothing;
+        var step = Math.Clamp(targetRatio - _ratio, -MaxRatioStep, MaxRatioStep);
+        _ratio += step;
 
         var outSamples = frames * _channels;
         Pump((int)(outSamples * _ratio) + 4);
 
-        if (_availSamples < 2)
-        {
-            Underruns++;
-            Array.Clear(outBuf, offset, count);
-            _pos = 0;
-            _hasLevel = false;
-            _slopeEma = 1.0; // 中断后速率估计需重新建立
-            return count;
-        }
-
+        // 先把上一块残留的相位推进掉
         var used = (int)_pos;
         if (used > 0)
         {
@@ -270,28 +275,19 @@ public sealed class SmoothPlayer : IWaveProvider
             _pos -= used;
         }
 
+        // 只输出输入能支撑的部分，绝不越过可取数据的边界推进相位
+        var maxOut = (int)Math.Floor((_availSamples - 1 - _pos) / _ratio);
+        if (maxOut < 0) maxOut = 0;
+        var realOut = Math.Min(outSamples, maxOut);
+
         var dst = offset;
-        for (var i = 0; i < outSamples; i++)
+        for (var i = 0; i < realOut; i++)
         {
             var idx = (int)_pos;
             var frac = (float)(_pos - idx);
-            float value;
-            if (idx + 1 < _availSamples)
-            {
-                var a = RingAt(idx);
-                var b = RingAt(idx + 1);
-                value = a + (b - a) * frac;
-            }
-            else if (idx < _availSamples)
-            {
-                value = RingAt(idx);
-            }
-            else
-            {
-                value = 0f;
-                Underruns++;
-            }
-
+            var a = RingAt(idx);
+            var b = RingAt(idx + 1);
+            var value = a + (b - a) * frac;
             var s = (short)Math.Clamp(value * 32767f, -32768f, 32767f);
             outBuf[dst++] = (byte)(s & 0xFF);
             outBuf[dst++] = (byte)((s >> 8) & 0xFF);
@@ -304,13 +300,21 @@ public sealed class SmoothPlayer : IWaveProvider
             Consume(consumed);
             _pos -= consumed;
         }
+
+        if (realOut < outSamples)
+        {
+            var remainBytes = (outSamples - realOut) * 2;
+            Array.Clear(outBuf, dst, remainBytes);
+            UnderrunBlocks++;
+            Underruns += outSamples - realOut;
+        }
+
         return count;
     }
 
     private void Pump(int neededSamples)
     {
-        var guard = 0;
-        while (_availSamples < neededSamples && guard++ < MaxPumpPerRead)
+        while (_availSamples < neededSamples)
         {
             var freeSamples = _ringSamples - _availSamples;
             if (freeSamples <= 0) return;
@@ -335,6 +339,5 @@ public sealed class SmoothPlayer : IWaveProvider
         if (n <= 0) return;
         _readSample = (_readSample + n) % _ringSamples;
         _availSamples -= n;
-        _consumedFrames += n / 2;
     }
 }
