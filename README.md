@@ -1,0 +1,62 @@
+# PhoneAudioLink
+
+把 Android 手机的系统媒体音频，通过局域网无损传到 Windows PC 播放。目标是替代 Bluetooth Audio Receiver 一类工具，规避 Windows 蓝牙 A2DP 接收端只能跑 SBC 的音质上限。
+
+## 范围
+
+- 只做手机到 PC 单向音频，不做麦克风、不做通话。
+- 传输走 Wi-Fi 局域网，不用蓝牙、不做有线。
+- 采集对象是手机整机媒体通道（USAGE_MEDIA / USAGE_GAME / USAGE_UNKNOWN）。
+- 无障碍通道（TalkBack 语音）不在可捕获白名单内，一期不做。
+- PC 端只做播放，一期不做虚拟声卡。
+
+## 目录
+
+- `docs/` 协议与设计文档
+- `pc/` Windows 端（.NET + WASAPI）
+- `android/` Android 端（Kotlin）
+
+## 分支约定
+
+- `master`：PC 端主干。
+- `android`：Android 端分支，只保留 `android/` 与 `docs/`。
+
+## 构建
+
+PC 端：
+
+```
+dotnet build pc/PhoneAudioLink.Pc/PhoneAudioLink.Pc.csproj -c Release
+```
+
+Android 端（需 JDK 21 与 Android SDK，路径写在 `android/local.properties`）：
+
+```
+set JAVA_HOME=D:\AI\VisualStudio\Shared\Android\openjdk\jdk-21.0.8
+set GRADLE_USER_HOME=D:\AI\gradle-home
+cd android
+D:\AI\gradle-8.14\bin\gradle.bat assembleDebug
+```
+
+## 发布 PC 端
+
+```
+dotnet publish pc/PhoneAudioLink.Pc/PhoneAudioLink.Pc.csproj -c Release -o dist/pc
+```
+
+## 使用步骤
+
+1. PC 端运行 `dist\pc\PhoneAudioLink.Pc.exe`，启动日志会打印本机 IPv4、端口（默认 47820）和日志路径。
+2. 手机打开 App，点「自动查找电脑」，几秒内自动填入电脑 IP 与端口；找不到时手动输入 IP。
+3. 点「开始使用」，在系统弹窗里确认投屏授权。握手成功后手机自动静音本机媒体外放，声音从电脑出来。
+4. 需要长时间串流时勾选「串流期间保持屏幕常亮」，屏幕会自动变暗但保持点亮，避免系统自动锁屏断开。
+5. 点停止只停止连接，不自动复制、也不清空日志；需要排查时点「获取日志」，所有日志合并复制到剪贴板，复制成功后才清空。
+6. 日志位置：PC 端在 exe 同目录 `logs`，手机端在应用私有目录 `files/logs`。
+
+## 已知限制
+
+- 手动锁屏（按电源键）会立即断开：Android 15 QPR1 起系统在锁屏时强制终止媒体投影会话，应用层无法绕过。
+- 保持屏幕常亮会明显耗电，OLED 长时间同画面有烧屏风险。
+- 微信语音的听筒模式走通话通道，抓不到；扬声器模式可以。
+- 电脑防火墙需要放行 UDP 47820，否则握手会超时。
+- 无障碍通道（TalkBack 语音）不在可捕获白名单内，本工具不提供读屏通道。

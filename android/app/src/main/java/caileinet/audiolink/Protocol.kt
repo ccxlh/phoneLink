@@ -18,6 +18,8 @@ object Protocol {
     const val TYPE_HELLO_ACK: Byte = 2
     const val TYPE_KEEPALIVE: Byte = 3
     const val TYPE_BYE: Byte = 4
+    const val TYPE_DISCOVER: Byte = 5
+    const val TYPE_ANNOUNCE: Byte = 6
 
     data class Packet(
         val type: Byte,

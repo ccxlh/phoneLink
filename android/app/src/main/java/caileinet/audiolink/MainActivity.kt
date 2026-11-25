@@ -28,6 +28,7 @@ class MainActivity : Activity() {
     companion object {
         private const val PREFS = "audiolink"
         private const val KEY_IP = "host"
+    private const val KEY_PORT = "port"
         private const val KEY_MUTE = "mute_on_connect"
     private const val KEY_KEEP_AWAKE = "keep_awake"
         private const val REQ_PERM = 1001
@@ -38,10 +39,13 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var detailView: TextView
     private lateinit var ipView: EditText
+    private lateinit var findButton: Button
     private lateinit var actionButton: Button
     private lateinit var muteCheck: CheckBox
     private lateinit var wakeCheck: CheckBox
     private lateinit var setupView: TextView
+    private var foundHost: String? = null
+    private var foundPort = Protocol.PORT
     private val handler = Handler(Looper.getMainLooper())
 
     private val refreshTask = object : Runnable {
@@ -121,11 +125,19 @@ class MainActivity : Activity() {
 
         ipView = EditText(this).apply {
             hint = "例如 192.168.1.100"
-            inputType = InputType.TYPE_CLASS_TEXT
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             textSize = 18f
             setText(getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_IP, ""))
         }
         root.addView(ipView)
+
+        findButton = Button(this).apply {
+            text = "自动查找电脑"
+            textSize = 16f
+            minHeight = dp(52)
+            setOnClickListener { startDiscovery() }
+        }
+        root.addView(findButton)
 
         muteCheck = CheckBox(this).apply {
             text = "连接成功后静音本机"
@@ -185,6 +197,56 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun startDiscovery() {
+        val state = CaptureService.state
+        if (state != CaptureState.IDLE && state != CaptureState.STOPPED) {
+            showTip("当前正在连接或串流，请先停止再查找电脑。")
+            return
+        }
+        findButton.isEnabled = false
+        statusView.announceForAccessibility("正在局域网里查找电脑，大约需要几秒")
+        Thread {
+            val list = try {
+                Discovery.scan()
+            } catch (e: Exception) {
+                Logger.e("Discover", "查找失败", e)
+                emptyList()
+            }
+            handler.post {
+                findButton.isEnabled = true
+                findButton.requestFocus()
+                when {
+                    list.isEmpty() -> {
+                        statusView.announceForAccessibility("没有找到电脑")
+                        showTip(
+                            "没有找到电脑。请确认电脑端程序已启动、手机和电脑在同一局域网、电脑防火墙允许 UDP 47820 端口。也可以手动输入 IP。"
+                        )
+                    }
+                    list.size == 1 -> applyPc(list[0])
+                    else -> {
+                        val labels = list.map { "${it.name}  ${it.host}" }
+                        AlertDialog.Builder(this)
+                            .setTitle("选择电脑")
+                            .setItems(labels.toTypedArray()) { _, which -> applyPc(list[which]) }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun applyPc(pc: Discovery.Pc) {
+        ipView.setText(pc.host)
+        foundHost = pc.host
+        foundPort = pc.port
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString(KEY_IP, pc.host)
+            .putInt(KEY_PORT, pc.port)
+            .apply()
+        statusView.announceForAccessibility("找到电脑 ${pc.name}，地址 ${pc.host}，端口 ${pc.port}，已填入输入框")
+    }
+
     private fun startFlow() {
         val needed = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -219,7 +281,9 @@ class MainActivity : Activity() {
             return
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_IP, ip).apply()
+        val port = if (foundHost == ip) foundPort else Protocol.PORT
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putInt(KEY_PORT, port)
             .putBoolean(KEY_MUTE, muteCheck.isChecked)
             .putBoolean(KEY_KEEP_AWAKE, wakeCheck.isChecked)
             .apply()
@@ -243,11 +307,12 @@ class MainActivity : Activity() {
             return
         }
         val ip = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_IP, "").orEmpty()
+        val port = getSharedPreferences(PREFS, MODE_PRIVATE).getInt(KEY_PORT, Protocol.PORT)
         val intent = Intent(this, CaptureService::class.java).apply {
             putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
             putExtra(CaptureService.EXTRA_RESULT_DATA, data)
             putExtra(CaptureService.EXTRA_HOST, ip)
-            putExtra(CaptureService.EXTRA_PORT, Protocol.PORT)
+            putExtra(CaptureService.EXTRA_PORT, port)
             putExtra(CaptureService.EXTRA_MUTE, muteCheck.isChecked)
             putExtra(CaptureService.EXTRA_KEEP_AWAKE, wakeCheck.isChecked)
         }
