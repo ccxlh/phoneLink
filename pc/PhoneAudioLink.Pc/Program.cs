@@ -31,7 +31,7 @@ internal static class Program
     private static long _clockOffsetMs;
     private static readonly byte[] Silence = new byte[FrameBytes * MaxGapPackets];
 
-    private static JitterProvider? _provider;
+    private static SmoothPlayer? _player;
     private static WasapiOut? _output;
     private static bool _expectedStop;
     private static long _rebuildCount;
@@ -55,7 +55,7 @@ internal static class Program
         Log.I("Start", "等待手机连接……");
 
         var buffer = new JitterBuffer(SampleRate, Channels, BitsPerSample, 200);
-        _provider = new JitterProvider(buffer, SampleRate, Channels);
+        _player = new SmoothPlayer(buffer, SampleRate, Channels, 60);
         CreateOutput();
 
         using var udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
@@ -71,7 +71,7 @@ internal static class Program
             if (_streaming && (now - _lastPacket).TotalSeconds > 3)
             {
                 _streaming = false;
-                buffer.Clear();
+                ResetPipeline(buffer);
                 Log.W("State", "断线：3 秒未收到手机数据，已停止输出并清空缓冲");
                 _remote = null;
                 _sessionId = 0;
@@ -88,10 +88,10 @@ internal static class Program
                 lastReport = now;
                 if (_streaming)
                 {
-                    var latency = buffer.BufferedMs + 20;
+                    var level = _player?.LevelMs ?? buffer.BufferedMs;
                     Log.I("State",
-                        $"缓冲 {buffer.BufferedMs}ms 估算延迟 {latency}ms 包 {_audioPackets} 丢 {_lostPackets} " +
-                        $"滑移 {buffer.SlipDrops}/{buffer.SlipInserts} 欠载 {buffer.UnderrunReads} 溢出 {buffer.OverrunDrops} " +
+                        $"缓冲 {buffer.BufferedMs}ms 合计水位 {level:F0}ms 包 {_audioPackets} 丢 {_lostPackets} " +
+                        $"变速 {(_player?.Ratio ?? 1.0):F5} 欠载 {_player?.Underruns ?? 0} 溢出 {buffer.OverrunDrops} " +
                         $"输出 {_output?.PlaybackState} 重建 {_rebuildCount}");
                 }
             }
@@ -120,7 +120,7 @@ internal static class Program
             try
             {
                 var output = new WasapiOut(AudioClientShareMode.Shared, 20);
-                output.Init(_provider!);
+                output.Init(_player!);
                 output.PlaybackStopped += (_, e) =>
                 {
                     if (_expectedStop) return;
@@ -155,8 +155,15 @@ internal static class Program
         }
         _output = null;
         _expectedStop = false;
-        buffer.Clear();
+        ResetPipeline(buffer);
         CreateOutput();
+    }
+
+    /// <summary>清空抖动缓冲并重置变速播放器的相位与预缓冲状态</summary>
+    private static void ResetPipeline(JitterBuffer buffer)
+    {
+        buffer.Clear();
+        _player?.Reset();
     }
 
     private static async Task ReceiveLoop(UdpClient udp, JitterBuffer buffer, int port)
@@ -200,7 +207,7 @@ internal static class Program
                         {
                             _lostPackets += gap;
                             Log.W("Rx", $"丢包过多 {gap} 个，已清空缓冲等待恢复");
-                            buffer.Clear();
+                            ResetPipeline(buffer);
                         }
                     }
                     else if (_lastSeq >= 0 && packet.Seq <= _lastSeq)
@@ -226,7 +233,7 @@ internal static class Program
                     if (packet.SessionId == _sessionId)
                     {
                         _streaming = false;
-                        buffer.Clear();
+                        ResetPipeline(buffer);
                         Log.I("Rx", "手机已主动断开");
                     }
                     break;
@@ -255,7 +262,7 @@ internal static class Program
         var isNew = packet.SessionId != _sessionId || _remote == null || !result.RemoteEndPoint.Equals(_remote);
         if (isNew)
         {
-            buffer.Clear();
+            ResetPipeline(buffer);
             _sessionId = packet.SessionId;
             _remote = result.RemoteEndPoint;
             _lastSeq = -1;

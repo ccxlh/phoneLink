@@ -29,7 +29,10 @@ local.properties
 id_rsa*
 
 # 工具与缓存
-tools/
+tools/*
+!tools/SmoothTest/
+!tools/SmoothTest/*.cs
+!tools/SmoothTest/*.csproj
 .idea/
 *.iml
 .vs/

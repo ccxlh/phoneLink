@@ -4,51 +4,41 @@ using NAudio.Wave;
 namespace PhoneAudioLink.Pc;
 
 /// <summary>
-/// 抖动缓冲：
-/// 1) 攒够目标水位才开播，开播前输出静音，避免刚连接时断续；
-/// 2) 播放中不足最小水位就补静音，防止欠载爆音；
-/// 3) 水位偏离目标时做单样本滑移，吸收两端时钟漂移，单样本跳变听不出来；
-/// 4) 超过上限丢最旧数据。
+/// 抖动缓冲：只负责字节的存取与溢出保护，读取端不再做单样本丢插。
+/// 变速与平滑由 SmoothPlayer 用相位插值完成。
 /// </summary>
 public sealed class JitterBuffer
 {
     private readonly object _lock = new();
     private readonly byte[] _ring;
-    private readonly int _bytesPerMs;
+    private readonly int _bytesPerFrame;
     private int _readPos;
     private int _writePos;
     private int _count;
-    private bool _primed;
 
     public int TargetMs { get; set; } = 60;
-    public int UnderrunMs { get; set; } = 30;
     public int MaxMs { get; }
-    public int DriftHighMs { get; set; } = 75;
-    public int DriftLowMs { get; set; } = 45;
-
-    public long UnderrunReads { get; private set; }
+    public int BytesPerMs { get; }
     public long OverrunDrops { get; private set; }
     public long DroppedBytes { get; private set; }
-    public long SlipDrops { get; private set; }
-    public long SlipInserts { get; private set; }
+    public long TotalWrittenBytes { get; private set; }
 
     public JitterBuffer(int sampleRate, int channels, int bitsPerSample, int maxMs)
     {
-        _bytesPerMs = sampleRate * channels * (bitsPerSample / 8) / 1000;
+        BytesPerMs = sampleRate * channels * (bitsPerSample / 8) / 1000;
+        _bytesPerFrame = channels * (bitsPerSample / 8);
         MaxMs = maxMs;
-        _ring = new byte[_bytesPerMs * maxMs];
+        _ring = new byte[BytesPerMs * maxMs];
     }
-
-    public int BytesPerMs => _bytesPerMs;
 
     public int BufferedMs
     {
-        get { lock (_lock) return _count / _bytesPerMs; }
+        get { lock (_lock) return _count / BytesPerMs; }
     }
 
-    public bool Primed
+    public int BufferedBytes
     {
-        get { lock (_lock) return _primed; }
+        get { lock (_lock) return _count; }
     }
 
     public void Write(byte[] data)
@@ -56,14 +46,18 @@ public sealed class JitterBuffer
         if (data.Length == 0) return;
         lock (_lock)
         {
-            var excess = _count + data.Length - _ring.Length;
-            if (excess > 0)
+            TotalWrittenBytes += data.Length;
+            var limit = _ring.Length - data.Length;
+            if (_count > limit)
             {
-                var drop = Math.Min(excess, _count);
-                _readPos = (_readPos + drop) % _ring.Length;
-                _count -= drop;
-                DroppedBytes += drop;
-                OverrunDrops++;
+                var target = Math.Min(BytesPerMs * TargetMs, limit);
+                var drop = _count - Math.Max(target, 0);
+                if (drop > 0)
+                {
+                    Advance(drop);
+                    DroppedBytes += drop;
+                    OverrunDrops++;
+                }
             }
 
             var remaining = data.Length;
@@ -81,87 +75,36 @@ public sealed class JitterBuffer
         }
     }
 
-    public int Read(byte[] buffer, int offset, int count)
+    /// <summary>读取至多 maxBytes，按帧对齐，返回实际字节数</summary>
+    public int ReadUpTo(int maxBytes, byte[] dst)
     {
         lock (_lock)
         {
-            if (!_primed)
+            var n = Math.Min(maxBytes, _count);
+            n -= n % _bytesPerFrame;
+            if (n <= 0) return 0;
+            var remaining = n;
+            var offset = 0;
+            while (remaining > 0)
             {
-                if (_count >= _bytesPerMs * TargetMs)
-                {
-                    _primed = true;
-                }
-                else
-                {
-                    Array.Clear(buffer, offset, count);
-                    return count;
-                }
+                var space = _ring.Length - _readPos;
+                var chunk = Math.Min(space, remaining);
+                Buffer.BlockCopy(_ring, _readPos, dst, offset, chunk);
+                _readPos = (_readPos + chunk) % _ring.Length;
+                _count -= chunk;
+                offset += chunk;
+                remaining -= chunk;
             }
-
-            if (_count <= 0)
-            {
-                Array.Clear(buffer, offset, count);
-                UnderrunReads++;
-                return count;
-            }
-
-            var minBytes = _bytesPerMs * UnderrunMs;
-            if (_count < minBytes)
-            {
-                var take = Math.Min(_count, count);
-                if (take > 0) CopyOut(buffer, offset, take, 0);
-                if (take < count)
-                {
-                    Array.Clear(buffer, offset + take, count - take);
-                    UnderrunReads++;
-                }
-                return count;
-            }
-
-            var bufferedMs = _count / _bytesPerMs;
-
-            if (bufferedMs > DriftHighMs && _count >= count + 4)
-            {
-                // 水位偏高，丢一个样本（4 字节），约 0.05% 速率修正
-                CopyOut(buffer, offset, count, 4);
-                SlipDrops++;
-                return count;
-            }
-
-            if (bufferedMs < DriftLowMs && _count >= 4 && count >= 8)
-            {
-                // 水位偏低，重复一个样本
-                CopyOut(buffer, offset, count - 4, 0);
-                Buffer.BlockCopy(buffer, offset + count - 8, buffer, offset + count - 4, 4);
-                SlipInserts++;
-                return count;
-            }
-
-            CopyOut(buffer, offset, Math.Min(count, _count), 0);
-            return count;
+            return n;
         }
     }
 
-    private void CopyOut(byte[] buffer, int offset, int count, int extraDrop)
+    private void Advance(int bytes)
     {
-        var remaining = count;
-        var dst = offset;
-        while (remaining > 0)
-        {
-            var space = _ring.Length - _readPos;
-            var chunk = Math.Min(space, remaining);
-            Buffer.BlockCopy(_ring, _readPos, buffer, dst, chunk);
-            _readPos = (_readPos + chunk) % _ring.Length;
-            _count -= chunk;
-            dst += chunk;
-            remaining -= chunk;
-        }
-
-        if (extraDrop > 0 && _count >= extraDrop)
-        {
-            _readPos = (_readPos + extraDrop) % _ring.Length;
-            _count -= extraDrop;
-        }
+        var n = Math.Min(bytes, _count);
+        if (n <= 0) return;
+        _readPos = (_readPos + n) % _ring.Length;
+        _count -= n;
     }
 
     public void Clear()
@@ -171,21 +114,227 @@ public sealed class JitterBuffer
             _readPos = 0;
             _writePos = 0;
             _count = 0;
-            _primed = false;
         }
     }
 }
 
-public sealed class JitterProvider : IWaveProvider
+/// <summary>
+/// 变速播放器：按缓冲水位用比例积分控制微调输出速率（最大 ±1.2%），
+/// 用相位线性插值连续变速，取代原来每 20 ms 丢或插一个样本的做法。
+/// </summary>
+public sealed class SmoothPlayer : IWaveProvider
 {
+    private const int PumpBytes = 3840; // 20 ms
+    private const int MaxPumpPerRead = 512;
+
     private readonly JitterBuffer _buffer;
+    private readonly int _sampleRate;
+    private readonly int _channels;
+    private readonly int _bytesPerFrame;
+    private readonly float[] _ring;
+    private readonly int _ringSamples;
+    private readonly byte[] _pump = new byte[PumpBytes];
+    private long _consumedFrames;
+    private long _outputFrames;
+    private long _lastWrittenFrames;
+    private long _lastOutputFrames;
+
+    private int _readSample;
+    private int _writeSample;
+    private int _availSamples;
+    private double _pos;
+    private bool _primed;
+    private double _slopeEma = 1.0;
+    private bool _hasLevel;
+    private double _ratio = 1.0;
+
+    public int TargetMs;
+    public double MaxDeviation = 0.008;
+    public double Kp = 0.0035;
+    private const int SlopeWindowFrames = 48000; // 1 秒
+    private const double RatioSmoothing = 0.15;
+    private const double SlopeSmoothing = 0.4;
+
+    public long Underruns { get; private set; }
+    public double Ratio => _ratio;
+    public double Slope => _slopeEma;
+
     public WaveFormat WaveFormat { get; }
 
-    public JitterProvider(JitterBuffer buffer, int sampleRate, int channels)
+    public SmoothPlayer(JitterBuffer buffer, int sampleRate, int channels, int targetMs)
     {
         _buffer = buffer;
+        _sampleRate = sampleRate;
+        _channels = channels;
+        _bytesPerFrame = channels * 2;
+        TargetMs = targetMs;
         WaveFormat = new WaveFormat(sampleRate, 16, channels);
+        _ringSamples = sampleRate * channels; // 1 秒
+        _ring = new float[_ringSamples];
     }
 
-    public int Read(byte[] buffer, int offset, int count) => _buffer.Read(buffer, offset, count);
+    /// <summary>输入侧合计水位，毫秒：抖动缓冲里的加上已搬进本地环的</summary>
+    public double LevelMs => LevelFrames * 1000.0 / _sampleRate;
+
+    private double LevelFrames => _buffer.BufferedBytes / 4.0 + _availSamples / 2.0;
+
+    public void Reset()
+    {
+        _buffer.Clear();
+        _readSample = 0;
+        _writeSample = 0;
+        _availSamples = 0;
+        _pos = 0;
+        _primed = false;
+        _slopeEma = 1.0;
+        _hasLevel = false;
+        _consumedFrames = 0;
+        _outputFrames = 0;
+        _lastWrittenFrames = 0;
+        _lastOutputFrames = 0;
+        _ratio = 1.0;
+        for (var i = 0; i < _ring.Length; i++) _ring[i] = 0f;
+    }
+
+    public int Read(byte[] outBuf, int offset, int count)
+    {
+        var frames = count / _bytesPerFrame;
+        if (frames <= 0)
+        {
+            Array.Clear(outBuf, offset, count);
+            return count;
+        }
+
+        var levelFrames = LevelFrames;
+        var levelMs = levelFrames * 1000.0 / _sampleRate;
+
+        // 以输出帧数（名义时间）为基准，统计单位时间写入多少帧，即输入速率
+        _outputFrames += frames;
+        if (!_hasLevel)
+        {
+            _lastWrittenFrames = _buffer.TotalWrittenBytes / 4;
+            _lastOutputFrames = _outputFrames;
+            _hasLevel = true;
+        }
+        else if (_outputFrames - _lastOutputFrames >= SlopeWindowFrames)
+        {
+            var written = _buffer.TotalWrittenBytes / 4;
+            var deltaWritten = written - _lastWrittenFrames;
+            var deltaOutput = _outputFrames - _lastOutputFrames;
+            if (deltaOutput > 0)
+            {
+                var slope = (double)deltaWritten / deltaOutput;
+                _slopeEma += (slope - _slopeEma) * SlopeSmoothing;
+            }
+            _lastWrittenFrames = written;
+            _lastOutputFrames = _outputFrames;
+        }
+
+        if (!_primed)
+        {
+            if (levelMs >= TargetMs)
+            {
+                _primed = true;
+                _slopeEma = 1.0;
+                _lastWrittenFrames = _buffer.TotalWrittenBytes / 4;
+                _lastOutputFrames = _outputFrames;
+            }
+            else
+            {
+                Array.Clear(outBuf, offset, count);
+                return count;
+            }
+        }
+
+        var err = Math.Clamp((levelMs - TargetMs) / Math.Max(1.0, TargetMs), -1.0, 1.0);
+        var targetRatio = Math.Clamp(_slopeEma + err * Kp, 1 - MaxDeviation, 1 + MaxDeviation);
+        _ratio += (targetRatio - _ratio) * RatioSmoothing;
+
+        var outSamples = frames * _channels;
+        Pump((int)(outSamples * _ratio) + 4);
+
+        if (_availSamples < 2)
+        {
+            Underruns++;
+            Array.Clear(outBuf, offset, count);
+            _pos = 0;
+            _hasLevel = false;
+            _slopeEma = 1.0; // 中断后速率估计需重新建立
+            return count;
+        }
+
+        var used = (int)_pos;
+        if (used > 0)
+        {
+            Consume(used);
+            _pos -= used;
+        }
+
+        var dst = offset;
+        for (var i = 0; i < outSamples; i++)
+        {
+            var idx = (int)_pos;
+            var frac = (float)(_pos - idx);
+            float value;
+            if (idx + 1 < _availSamples)
+            {
+                var a = RingAt(idx);
+                var b = RingAt(idx + 1);
+                value = a + (b - a) * frac;
+            }
+            else if (idx < _availSamples)
+            {
+                value = RingAt(idx);
+            }
+            else
+            {
+                value = 0f;
+                Underruns++;
+            }
+
+            var s = (short)Math.Clamp(value * 32767f, -32768f, 32767f);
+            outBuf[dst++] = (byte)(s & 0xFF);
+            outBuf[dst++] = (byte)((s >> 8) & 0xFF);
+            _pos += _ratio;
+        }
+
+        var consumed = (int)_pos;
+        if (consumed > 0)
+        {
+            Consume(consumed);
+            _pos -= consumed;
+        }
+        return count;
+    }
+
+    private void Pump(int neededSamples)
+    {
+        var guard = 0;
+        while (_availSamples < neededSamples && guard++ < MaxPumpPerRead)
+        {
+            var freeSamples = _ringSamples - _availSamples;
+            if (freeSamples <= 0) return;
+            var maxBytes = Math.Min(PumpBytes, freeSamples * 2);
+            var n = _buffer.ReadUpTo(maxBytes, _pump);
+            if (n <= 0) return;
+            for (var i = 0; i < n / 2; i++)
+            {
+                var s = (short)(_pump[i * 2] | (_pump[i * 2 + 1] << 8));
+                _ring[_writeSample] = s / 32768f;
+                _writeSample = (_writeSample + 1) % _ringSamples;
+            }
+            _availSamples += n / 2;
+        }
+    }
+
+    private float RingAt(int index) => _ring[(_readSample + index) % _ringSamples];
+
+    private void Consume(int samples)
+    {
+        var n = Math.Min(samples, _availSamples);
+        if (n <= 0) return;
+        _readSample = (_readSample + n) % _ringSamples;
+        _availSamples -= n;
+        _consumedFrames += n / 2;
+    }
 }
