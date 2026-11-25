@@ -168,13 +168,26 @@ class UdpSender(
         disposed = true
         running = false
         Logger.i("Udp", "停止发送。累计发 ${sentPackets} 包，失败 ${sendErrors} 次，音频包 ${seq} 个")
-        if (connected) {
-            sendRaw(Protocol.build(Protocol.TYPE_BYE, 0, nowUs(), sessionId))
-        }
+        val wasConnected = connected
         connected = false
-        try {
-            socket.close()
-        } catch (_: Exception) {
+        if (wasConnected) {
+            val bye = Protocol.build(Protocol.TYPE_BYE, 0, nowUs(), sessionId)
+            // 停止包不能在主线程发送，否则 NetworkOnMainThreadException
+            Thread {
+                try {
+                    sendRaw(bye)
+                } catch (_: Exception) {
+                }
+                try {
+                    socket.close()
+                } catch (_: Exception) {
+                }
+            }.start()
+        } else {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
         }
     }
 }

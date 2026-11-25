@@ -8,10 +8,13 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
@@ -36,6 +39,7 @@ class MainActivity : Activity() {
     private lateinit var ipView: EditText
     private lateinit var actionButton: Button
     private lateinit var muteCheck: CheckBox
+    private lateinit var setupView: TextView
     private val handler = Handler(Looper.getMainLooper())
 
     private val refreshTask = object : Runnable {
@@ -69,6 +73,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        updateSetupStatus()
         handler.post(refreshTask)
     }
 
@@ -134,6 +139,19 @@ class MainActivity : Activity() {
             setOnClickListener { onActionClicked() }
         }
         root.addView(actionButton)
+
+        setupView = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, dp(14), 0, dp(6))
+        }
+        root.addView(setupView)
+
+        root.addView(Button(this).apply {
+            text = "检查后台设置"
+            textSize = 16f
+            minHeight = dp(52)
+            setOnClickListener { checkBackgroundSettings() }
+        })
 
         root.addView(TextView(this).apply {
             text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。点停止会恢复音量，并把本次日志复制到剪贴板。"
@@ -237,6 +255,62 @@ class MainActivity : Activity() {
                 statusView.announceForAccessibility("已停止，本次没有日志")
             }
         }, 900)
+    }
+
+    private fun isIgnoringBattery(): Boolean = try {
+        getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun updateSetupStatus() {
+        setupView.text = if (isIgnoringBattery()) {
+            "后台限制：已加入电池优化白名单。若仍被系统杀掉，还需在系统设置里允许自启动与后台运行。"
+        } else {
+            "后台限制：尚未加入电池优化白名单，息屏后系统可能断开连接，建议点下方按钮设置。"
+        }
+    }
+
+    private fun checkBackgroundSettings() {
+        if (!isIgnoringBattery()) {
+            AlertDialog.Builder(this)
+                .setTitle("后台保活设置")
+                .setMessage("请允许本应用不受电池优化限制，否则息屏后系统可能断开采集。点去设置后，在系统弹窗里选允许。")
+                .setPositiveButton("去设置") { _, _ ->
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Logger.w("Activity", "打开电池优化设置失败：" + e.message)
+                        openAppDetails()
+                    }
+                }
+                .setNegativeButton("稍后", null)
+                .show()
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle("后台保活设置")
+                .setMessage("电池优化白名单已允许。若息屏后仍被断开，还需要在系统设置里把本应用设为允许自启动、后台运行不限制。")
+                .setPositiveButton("打开应用详情") { _, _ -> openAppDetails() }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+        statusView.announceForAccessibility(setupView.text)
+    }
+
+    private fun openAppDetails() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+            )
+        } catch (e: Exception) {
+            Logger.e("Activity", "打开应用详情失败", e)
+            showTip("无法打开应用详情页，请手动到系统设置里找本应用。")
+        }
     }
 
     private fun showTip(message: String) {
