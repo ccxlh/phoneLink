@@ -29,6 +29,7 @@ class MainActivity : Activity() {
         private const val PREFS = "audiolink"
         private const val KEY_IP = "host"
         private const val KEY_MUTE = "mute_on_connect"
+    private const val KEY_KEEP_AWAKE = "keep_awake"
         private const val REQ_PERM = 1001
         private const val REQ_PROJECTION = 1002
         private val IP_PATTERN = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
@@ -39,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var ipView: EditText
     private lateinit var actionButton: Button
     private lateinit var muteCheck: CheckBox
+    private lateinit var wakeCheck: CheckBox
     private lateinit var setupView: TextView
     private val handler = Handler(Looper.getMainLooper())
 
@@ -132,6 +134,13 @@ class MainActivity : Activity() {
         }
         root.addView(muteCheck)
 
+        wakeCheck = CheckBox(this).apply {
+            text = "串流期间保持屏幕常亮（避免自动锁屏断开）"
+            textSize = 16f
+            isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_KEEP_AWAKE, true)
+        }
+        root.addView(wakeCheck)
+
         actionButton = Button(this).apply {
             text = "开始使用"
             textSize = 20f
@@ -161,7 +170,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。点停止只停止连接，不会自动复制或清空日志；需要日志时点获取日志，会把所有日志复制到剪贴板，复制成功后才清空。"
+            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。点停止只停止连接，不会自动复制或清空日志；需要日志时点获取日志，会把所有日志复制到剪贴板，复制成功后才清空。"
             textSize = 14f
             setPadding(0, dp(18), 0, 0)
         })
@@ -211,7 +220,9 @@ class MainActivity : Activity() {
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_IP, ip).apply()
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putBoolean(KEY_MUTE, muteCheck.isChecked).apply()
+            .putBoolean(KEY_MUTE, muteCheck.isChecked)
+            .putBoolean(KEY_KEEP_AWAKE, wakeCheck.isChecked)
+            .apply()
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
             @Suppress("DEPRECATION")
@@ -238,6 +249,7 @@ class MainActivity : Activity() {
             putExtra(CaptureService.EXTRA_HOST, ip)
             putExtra(CaptureService.EXTRA_PORT, Protocol.PORT)
             putExtra(CaptureService.EXTRA_MUTE, muteCheck.isChecked)
+            putExtra(CaptureService.EXTRA_KEEP_AWAKE, wakeCheck.isChecked)
         }
         startForegroundService(intent)
         statusView.announceForAccessibility("已开始，等待电脑应答")

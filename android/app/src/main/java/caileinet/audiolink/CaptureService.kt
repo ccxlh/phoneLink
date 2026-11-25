@@ -34,6 +34,7 @@ class CaptureService : Service() {
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
         const val EXTRA_MUTE = "mute"
+        const val EXTRA_KEEP_AWAKE = "keepAwake"
 
         const val ACTION_STOP = "caileinet.audiolink.STOP"
         const val EXTRA_STOP_REASON = "stopReason"
@@ -57,6 +58,7 @@ class CaptureService : Service() {
     private var captureThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var screenLock: PowerManager.WakeLock? = null
     private var volumeObserver: ContentObserver? = null
     private val handler = Handler(Looper.getMainLooper())
 
@@ -105,6 +107,7 @@ class CaptureService : Service() {
         val host = intent.getStringExtra(EXTRA_HOST) ?: ""
         val port = intent.getIntExtra(EXTRA_PORT, Protocol.PORT)
         val muteOnConnect = intent.getBooleanExtra(EXTRA_MUTE, true)
+        val keepAwake = intent.getBooleanExtra(EXTRA_KEEP_AWAKE, true)
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -124,7 +127,7 @@ class CaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        acquireLocks()
+        acquireLocks(keepAwake)
         beginCapture(resultCode, resultData, host, port, muteOnConnect)
         handler.post(heartbeatTask)
         return START_NOT_STICKY
@@ -360,7 +363,7 @@ class CaptureService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun acquireLocks() {
+    private fun acquireLocks(keepAwake: Boolean) {
         try {
             val pm = getSystemService(PowerManager::class.java)
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dbao:capture").apply {
@@ -373,12 +376,25 @@ class CaptureService : Service() {
                 acquire()
             }
             Logger.i("Service", "已持有 CPU 与 Wi-Fi 锁")
+            if (keepAwake) {
+                @Suppress("DEPRECATION")
+                screenLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "dbao:screen").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                Logger.i("Service", "已持有屏幕常亮锁，串流期间不会自动锁屏，屏幕会变暗但保持点亮")
+            }
         } catch (e: Exception) {
             Logger.e("Service", "获取锁失败", e)
         }
     }
 
     private fun releaseLocks() {
+        try {
+            if (screenLock?.isHeld == true) screenLock?.release()
+        } catch (_: Exception) {
+        }
+        screenLock = null
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
