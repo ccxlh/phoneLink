@@ -29,6 +29,9 @@ internal static class Program
     private static long _audioPackets;
     private static long _phoneWallMs;
     private static long _clockOffsetMs;
+    private static DateTime _lastAudioRecv = DateTime.MinValue;
+    private static long _recvGapOver40;
+    private static long _recvMaxGapMs;
     private static readonly byte[] Silence = new byte[FrameBytes * MaxGapPackets];
 
     private static SmoothPlayer? _player;
@@ -54,8 +57,8 @@ internal static class Program
         Log.I("Start", "支持手机端自动发现：同一局域网内收到发现请求即应答机器名与端口");
         Log.I("Start", "等待手机连接……");
 
-        var buffer = new JitterBuffer(SampleRate, Channels, BitsPerSample, 200);
-        _player = new SmoothPlayer(buffer, SampleRate, Channels, 100);
+        var buffer = new JitterBuffer(SampleRate, Channels, BitsPerSample, 600);
+        _player = new SmoothPlayer(buffer, SampleRate, Channels, 120);
         CreateOutput();
 
         using var udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
@@ -89,10 +92,20 @@ internal static class Program
                 if (_streaming)
                 {
                     var level = _player?.LevelMs ?? buffer.BufferedMs;
+                    var calls = 0L;
+                    var readBytes = 0L;
+                    var realBytes = 0L;
+                    var pumpedBytes = 0L;
+                    _player?.TakeDiag(out calls, out readBytes, out realBytes, out pumpedBytes);
+                    var realPct = readBytes > 0 ? realBytes * 100.0 / readBytes : 100.0;
                     Log.I("State",
                         $"缓冲 {buffer.BufferedMs}ms 合计水位 {level:F0}ms 包 {_audioPackets} 丢 {_lostPackets} " +
                         $"变速 {(_player?.Ratio ?? 1.0):F4} 估计 {(_player?.DriftEstimate ?? 1.0):F4} 欠载块 {_player?.UnderrunBlocks ?? 0} 溢出 {buffer.OverrunDrops} " +
+                        $"读 {calls}次/2s 每块 {readBytes / Math.Max(1, calls)}B 实用 {realPct:F1}% 补入 {pumpedBytes / 1024.0:F1}KB " +
+                        $"间隔>40ms {_recvGapOver40}次 最大间隔 {_recvMaxGapMs}ms " +
                         $"输出 {_output?.PlaybackState} 重建 {_rebuildCount}");
+                    _recvGapOver40 = 0;
+                    _recvMaxGapMs = 0;
                 }
             }
         }
@@ -217,7 +230,15 @@ internal static class Program
 
                     _lastSeq = packet.Seq;
                     _audioPackets++;
-                    _lastPacket = DateTime.Now;
+                    var recvNow = DateTime.Now;
+                    if (_lastAudioRecv != DateTime.MinValue)
+                    {
+                        var gapMs = (recvNow - _lastAudioRecv).TotalMilliseconds;
+                        if (gapMs > 40) _recvGapOver40++;
+                        if (gapMs > _recvMaxGapMs) _recvMaxGapMs = (long)gapMs;
+                    }
+                    _lastAudioRecv = recvNow;
+                    _lastPacket = recvNow;
                     buffer.Write(packet.Payload);
                     break;
 

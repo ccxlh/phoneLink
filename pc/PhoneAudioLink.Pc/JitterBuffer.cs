@@ -50,8 +50,10 @@ public sealed class JitterBuffer
             var limit = _ring.Length - data.Length;
             if (_count > limit)
             {
+                // 超容量时先丢一半的超出量，避免一次丢掉几十上百毫秒造成明显断裂
                 var target = Math.Min(BytesPerMs * TargetMs, limit);
-                var drop = _count - Math.Max(target, 0);
+                var excess = _count - target;
+                var drop = Math.Max(excess / 2, _bytesPerFrame);
                 if (drop > 0)
                 {
                     Advance(drop);
@@ -150,6 +152,11 @@ public sealed class SmoothPlayer : IWaveProvider
 
     private double _ratio = 1.0;
 
+    private long _readCalls;
+    private long _readBytes;
+    private long _realOutBytes;
+    private long _pumpedBytes;
+
     public int TargetMs;
     public double MaxDeviation = 0.005;
     public double Kp = 0.0002;
@@ -164,6 +171,19 @@ public sealed class SmoothPlayer : IWaveProvider
     public double Ratio => _ratio;
     public double DriftEstimate => _slopeEma;
     public int AvailSamplesNow => _availSamples;
+
+    /// <summary>取走自上次调用以来的读统计，用于诊断日志</summary>
+    public void TakeDiag(out long calls, out long readBytes, out long realOutBytes, out long pumpedBytes)
+    {
+        calls = _readCalls;
+        readBytes = _readBytes;
+        realOutBytes = _realOutBytes;
+        pumpedBytes = _pumpedBytes;
+        _readCalls = 0;
+        _readBytes = 0;
+        _realOutBytes = 0;
+        _pumpedBytes = 0;
+    }
 
     public WaveFormat WaveFormat { get; }
 
@@ -309,6 +329,10 @@ public sealed class SmoothPlayer : IWaveProvider
             Underruns += outSamples - realOut;
         }
 
+        _readCalls++;
+        _readBytes += count;
+        _realOutBytes += realOut * 2;
+
         return count;
     }
 
@@ -321,6 +345,7 @@ public sealed class SmoothPlayer : IWaveProvider
             var maxBytes = Math.Min(PumpBytes, freeSamples * 2);
             var n = _buffer.ReadUpTo(maxBytes, _pump);
             if (n <= 0) return;
+            _pumpedBytes += n;
             for (var i = 0; i < n / 2; i++)
             {
                 var s = (short)(_pump[i * 2] | (_pump[i * 2 + 1] << 8));
