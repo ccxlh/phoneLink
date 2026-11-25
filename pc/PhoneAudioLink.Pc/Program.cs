@@ -4,6 +4,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -30,6 +31,11 @@ internal static class Program
     private static long _clockOffsetMs;
     private static readonly byte[] Silence = new byte[FrameBytes * MaxGapPackets];
 
+    private static JitterProvider? _provider;
+    private static WasapiOut? _output;
+    private static bool _expectedStop;
+    private static long _rebuildCount;
+
     private static async Task Main(string[] args)
     {
         var port = DefaultPort;
@@ -44,14 +50,12 @@ internal static class Program
         Log.I("Start", "日志文件：" + Log.FilePath);
         foreach (var ip in GetLocalIPv4())
             Log.I("Start", "本机 IPv4 " + ip);
+        LogDevice();
         Log.I("Start", "等待手机连接……");
 
         var buffer = new JitterBuffer(SampleRate, Channels, BitsPerSample, 200);
-        var provider = new JitterProvider(buffer, SampleRate, Channels);
-
-        using var output = new WasapiOut(AudioClientShareMode.Shared, 20);
-        output.Init(provider);
-        output.Play();
+        _provider = new JitterProvider(buffer, SampleRate, Channels);
+        CreateOutput();
 
         using var udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
         _ = Task.Run(() => ReceiveLoop(udp, buffer));
@@ -72,6 +76,12 @@ internal static class Program
                 _sessionId = 0;
             }
 
+            if (_streaming && _output != null && _output.PlaybackState != PlaybackState.Playing)
+            {
+                Log.W("Out", $"输出流未在播放（状态 {_output.PlaybackState}），重建输出");
+                RebuildOutput(buffer);
+            }
+
             if ((now - lastReport).TotalSeconds >= 2)
             {
                 lastReport = now;
@@ -80,10 +90,72 @@ internal static class Program
                     var latency = buffer.BufferedMs + 20;
                     Log.I("State",
                         $"缓冲 {buffer.BufferedMs}ms 估算延迟 {latency}ms 包 {_audioPackets} 丢 {_lostPackets} " +
-                        $"滑移 {buffer.SlipDrops}/{buffer.SlipInserts} 欠载 {buffer.UnderrunReads} 溢出 {buffer.OverrunDrops}");
+                        $"滑移 {buffer.SlipDrops}/{buffer.SlipInserts} 欠载 {buffer.UnderrunReads} 溢出 {buffer.OverrunDrops} " +
+                        $"输出 {_output?.PlaybackState} 重建 {_rebuildCount}");
                 }
             }
         }
+    }
+
+    private static void LogDevice()
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var mix = device.AudioClient.MixFormat;
+            Log.I("Out", $"默认输出设备 {device.FriendlyName}，混音格式 {mix.SampleRate}Hz/{mix.Channels}ch/{mix.BitsPerSample}bit");
+        }
+        catch (Exception ex)
+        {
+            Log.W("Out", "读取默认输出设备失败：" + ex.Message);
+        }
+    }
+
+    private static void CreateOutput()
+    {
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            try
+            {
+                var output = new WasapiOut(AudioClientShareMode.Shared, 20);
+                output.Init(_provider!);
+                output.PlaybackStopped += (_, e) =>
+                {
+                    if (_expectedStop) return;
+                    Log.W("Out", e.Exception != null
+                        ? "输出流被停止，异常：" + e.Exception.Message
+                        : "输出流被停止");
+                };
+                output.Play();
+                _output = output;
+                Log.I("Out", $"输出已启动 状态 {output.PlaybackState}");
+                return;
+            }
+            catch (Exception ex)
+            {
+                Log.W("Out", $"输出启动失败（第 {attempt} 次）：{ex.Message}");
+                Thread.Sleep(400);
+            }
+        }
+        Log.W("Out", "输出启动三次均失败，将每秒重试");
+    }
+
+    private static void RebuildOutput(JitterBuffer buffer)
+    {
+        _rebuildCount++;
+        _expectedStop = true;
+        try
+        {
+            _output?.Dispose();
+        }
+        catch
+        {
+        }
+        _output = null;
+        _expectedStop = false;
+        buffer.Clear();
+        CreateOutput();
     }
 
     private static async Task ReceiveLoop(UdpClient udp, JitterBuffer buffer)
@@ -119,20 +191,20 @@ internal static class Program
                         var gap = (int)(packet.Seq - _lastSeq - 1);
                         if (gap > 0 && gap <= MaxGapPackets)
                         {
-                            buffer.Write(Silence.AsSpan(0, gap * FrameBytes).ToArray());
+                            buffer.Write(new byte[gap * FrameBytes]);
                             _lostPackets += gap;
                             Log.W("Rx", $"丢包 {gap} 个（{gap * 5}ms），已补静音");
                         }
                         else if (gap > MaxGapPackets)
                         {
                             _lostPackets += gap;
-                            Log.W("Rx", $"丢包过多 {gap} 个，已丢弃旧缓冲等待恢复");
+                            Log.W("Rx", $"丢包过多 {gap} 个，已清空缓冲等待恢复");
                             buffer.Clear();
                         }
                     }
                     else if (_lastSeq >= 0 && packet.Seq <= _lastSeq)
                     {
-                        break; // 乱序或重复，丢弃
+                        break;
                     }
 
                     _lastSeq = packet.Seq;
