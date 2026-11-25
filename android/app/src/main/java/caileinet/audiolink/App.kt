@@ -31,6 +31,7 @@ class App : Application() {
 
                     // 灭屏后系统会停止媒体投影，这里先主动收尾，保证音量一定恢复
                     if (action == Intent.ACTION_SCREEN_OFF) {
+                        Logger.i("App", "收到屏幕关闭，连接状态 " + CaptureService.state)
                         val s = CaptureService.state
                         if (s == CaptureState.STREAMING || s == CaptureState.CONNECTING) {
                             Logger.w("App", "屏幕关闭，主动停止连接并恢复音量")

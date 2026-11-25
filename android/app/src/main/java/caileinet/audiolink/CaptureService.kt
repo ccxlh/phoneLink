@@ -296,6 +296,9 @@ class CaptureService : Service() {
         handler.removeCallbacks(heartbeatTask)
         stopVolumeGuard()
 
+        // 先恢复音量再做资源清理，缩短全程静音的时间
+        val restored = VolumeGuard.restore(this, reason)
+
         try {
             sender?.stop()
         } catch (_: Exception) {
@@ -326,7 +329,6 @@ class CaptureService : Service() {
         } catch (_: Exception) {
         }
 
-        val restored = VolumeGuard.restore(this, reason)
         releaseLocks()
 
         // 恢复成功才取消看门狗；没恢复成功就继续排队重试，避免音量永久停在 0
