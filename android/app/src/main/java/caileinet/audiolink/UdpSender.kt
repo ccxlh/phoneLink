@@ -4,6 +4,8 @@ import android.os.SystemClock
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 /**
@@ -31,6 +33,10 @@ class UdpSender(
     private var sentPackets = 0L
     private var sendErrors = 0L
 
+    /** 采集线程与发送线程解耦：采集块先入队，发送线程按 5 ms 节拍均匀出包 */
+    private val audioQueue = LinkedBlockingDeque<ByteArray>(120) // 120 × 5 ms = 600 ms
+    private val queueDrops = AtomicLong()
+
     private val helloText = buildString {
         append(Protocol.SAMPLE_RATE).append(',')
         append(Protocol.CHANNELS).append(',')
@@ -52,6 +58,7 @@ class UdpSender(
         Thread({ helloLoop() }, "dbao-hello").apply { isDaemon = true }.start()
         Thread({ keepAliveLoop() }, "dbao-ka").apply { isDaemon = true }.start()
         Thread({ watchdogLoop() }, "dbao-wd").apply { isDaemon = true }.start()
+        Thread({ pacedSendLoop() }, "dbao-pace").apply { isDaemon = true; priority = Thread.MAX_PRIORITY }.start()
     }
 
     private fun nowUs() = SystemClock.elapsedRealtimeNanos() / 1000
@@ -154,13 +161,65 @@ class UdpSender(
         }
     }
 
+    /** 采集线程调用：只是入队，不做任何阻塞或发送 */
     fun sendAudio(pcm: ByteArray, length: Int) {
         if (!connected || disposed) return
-        val payload = if (length == pcm.size) pcm else pcm.copyOfRange(0, length)
-        val bytes = Protocol.build(Protocol.TYPE_AUDIO, seq, nowUs(), sessionId, payload)
-        seq++
-        lastAudioSentMs = SystemClock.elapsedRealtime()
-        sendRaw(bytes)
+        val chunk = if (length == pcm.size) pcm.copyOf() else pcm.copyOfRange(0, length)
+        while (!audioQueue.offerLast(chunk)) {
+            // 队列满说明发送线程落后，丢最旧一块，保证端到端延迟不增长
+            if (audioQueue.pollFirst() == null) break
+            queueDrops.incrementAndGet()
+        }
+    }
+
+    private fun pacedSendLoop() {
+        val periodNs = 5_000_000L
+        var nextNs = System.nanoTime()
+        var lastReportNs = nextNs
+        var sentInWindow = 0L
+        var maxDepth = 0
+        var lateNs = 0L
+        while (running) {
+            nextNs += periodNs
+            val remain = nextNs - System.nanoTime()
+            if (remain > 1_500_000L) {
+                Thread.sleep((remain - 800_000L) / 1_000_000L)
+            }
+            while (System.nanoTime() < nextNs) {
+                // 自旋校准到 5 ms 边界
+            }
+            val behind = System.nanoTime() - nextNs
+            if (behind > 100_000_000L) {
+                // 落后超过 100 ms（线程被长阻塞），重置节拍，避免连续补发
+                nextNs = System.nanoTime()
+            } else if (behind > lateNs) {
+                lateNs = behind
+            }
+
+            val chunk = audioQueue.pollFirst()
+            if (chunk != null) {
+                val bytes = Protocol.build(Protocol.TYPE_AUDIO, seq, nowUs(), sessionId, chunk)
+                seq++
+                lastAudioSentMs = SystemClock.elapsedRealtime()
+                sendRaw(bytes)
+                sentInWindow++
+            }
+
+            val depth = audioQueue.size
+            if (depth > maxDepth) maxDepth = depth
+
+            val nowNs = System.nanoTime()
+            if (nowNs - lastReportNs >= 2_000_000_000L) {
+                Logger.i(
+                    "Pace",
+                    "队列 ${maxDepth}/120 丢旧块 ${queueDrops.get()} 发送 ${sentInWindow} 包/2s 最大节拍延迟 ${lateNs / 1_000_000}ms"
+                )
+                maxDepth = 0
+                sentInWindow = 0
+                lateNs = 0
+                lastReportNs = nowNs
+            }
+        }
     }
 
     fun stop() {

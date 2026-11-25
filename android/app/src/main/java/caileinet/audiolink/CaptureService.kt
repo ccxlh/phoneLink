@@ -223,6 +223,11 @@ class CaptureService : Service() {
             captureThread = Thread({
                 val buf = ByteArray(Protocol.FRAME_BYTES)
                 var readErrors = 0
+                var lastReadMs = 0L
+                var maxReadGapMs = 0L
+                var gapOver20 = 0
+                var readsInWindow = 0
+                var lastReportMs = SystemClock.elapsedRealtime()
                 while (running) {
                     val n = try {
                         rec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
@@ -231,8 +236,26 @@ class CaptureService : Service() {
                         -1
                     }
                     if (n > 0) {
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (lastReadMs != 0L) {
+                            val gap = nowMs - lastReadMs
+                            if (gap > 20) gapOver20++
+                            if (gap > maxReadGapMs) maxReadGapMs = gap
+                        }
+                        lastReadMs = nowMs
+                        readsInWindow++
                         udp.sendAudio(buf, n)
                         readErrors = 0
+                        if (nowMs - lastReportMs >= 2000) {
+                            Logger.i(
+                                "Capture",
+                                "读取 ${readsInWindow} 次/2s 间隔超20ms ${gapOver20} 次 最大间隔 ${maxReadGapMs}ms"
+                            )
+                            readsInWindow = 0
+                            gapOver20 = 0
+                            maxReadGapMs = 0
+                            lastReportMs = nowMs
+                        }
                     } else if (n < 0) {
                         readErrors++
                         if (readErrors == 1 || readErrors % 50 == 0) {
