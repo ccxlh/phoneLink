@@ -154,14 +154,14 @@ class MainActivity : Activity() {
         })
 
         root.addView(Button(this).apply {
-            text = "复制上次日志"
+            text = "获取日志"
             textSize = 16f
             minHeight = dp(52)
-            setOnClickListener { copyPreviousLog() }
+            setOnClickListener { copyLogsAndClear() }
         })
 
         root.addView(TextView(this).apply {
-            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。点停止会恢复音量，并把本次日志复制到剪贴板。"
+            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。点停止只停止连接，不会自动复制或清空日志；需要日志时点获取日志，会把所有日志复制到剪贴板，复制成功后才清空。"
             textSize = 14f
             setPadding(0, dp(18), 0, 0)
         })
@@ -172,7 +172,7 @@ class MainActivity : Activity() {
     private fun onActionClicked() {
         when (CaptureService.state) {
             CaptureState.IDLE, CaptureState.STOPPED -> startFlow()
-            else -> stopAndCopyLog()
+            else -> stopOnly()
         }
     }
 
@@ -243,25 +243,28 @@ class MainActivity : Activity() {
         statusView.announceForAccessibility("已开始，等待电脑应答")
     }
 
-    private fun stopAndCopyLog() {
+    private fun stopOnly() {
         startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
-        statusView.announceForAccessibility("正在停止")
-        handler.postDelayed({
-            val text = Logger.readAll()
-            if (text.isNotEmpty()) {
-                try {
-                    val cm = getSystemService(ClipboardManager::class.java)
-                    cm.setPrimaryClip(ClipData.newPlainText("PhoneAudioLink 日志", text))
-                    Logger.clear()
-                    statusView.announceForAccessibility("已停止，日志已复制到剪贴板，共 ${text.length} 字符")
-                } catch (e: Exception) {
-                    Logger.e("Activity", "复制日志失败", e)
-                    showTip("日志已停止记录，但复制到剪贴板失败。日志文件：" + Logger.path())
-                }
-            } else {
-                statusView.announceForAccessibility("已停止，本次没有日志")
-            }
-        }, 900)
+        statusView.announceForAccessibility("正在停止。日志不会清空，需要时点获取日志")
+    }
+
+    private fun copyLogsAndClear() {
+        val (files, chars, text) = Logger.readAllSessions(this)
+        if (files == 0 || chars == 0) {
+            statusView.announceForAccessibility("暂无可复制的日志")
+            showTip("应用私有目录里还没有日志。连接过一次之后才会有。")
+            return
+        }
+        try {
+            getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("PhoneAudioLink 日志", text))
+        } catch (e: Exception) {
+            Logger.e("Activity", "复制日志失败，未删除文件", e)
+            showTip("复制失败，日志文件保留在应用私有目录 files/logs。")
+            return
+        }
+        val cleared = Logger.deleteAllSessions(this)
+        statusView.announceForAccessibility("已复制 $files 个日志文件、$chars 个字符到剪贴板，随后清空 $cleared 个文件")
     }
 
     private fun isIgnoringBattery(): Boolean = try {
@@ -307,24 +310,6 @@ class MainActivity : Activity() {
                 .show()
         }
         statusView.announceForAccessibility(setupView.text)
-    }
-
-    private fun copyPreviousLog() {
-        val item = Logger.readLatestPrevious(this)
-        if (item == null) {
-            statusView.announceForAccessibility("没有找到上一次的日志")
-            showTip("没有找到带内容的历史日志。历史日志只在应用被系统停止、没有手动点停止时才会保留。")
-            return
-        }
-        val (name, text) = item
-        try {
-            getSystemService(ClipboardManager::class.java)
-                .setPrimaryClip(ClipData.newPlainText("PhoneAudioLink 历史日志", text))
-            statusView.announceForAccessibility("已复制上次日志 $name，共 ${text.length} 个字符")
-        } catch (e: Exception) {
-            Logger.e("Activity", "复制历史日志失败", e)
-            showTip("复制失败，日志文件在应用私有目录 files/logs/$name")
-        }
     }
 
     private fun openAppDetails() {

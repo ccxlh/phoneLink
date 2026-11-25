@@ -101,7 +101,7 @@ class CaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        Logger.init(applicationContext)
+        Logger.startNewSession(applicationContext)
         val host = intent.getStringExtra(EXTRA_HOST) ?: ""
         val port = intent.getIntExtra(EXTRA_PORT, Protocol.PORT)
         val muteOnConnect = intent.getBooleanExtra(EXTRA_MUTE, true)

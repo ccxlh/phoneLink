@@ -8,8 +8,9 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 会话日志：写入应用私有目录 files/logs/session-*.log，同时输出 logcat。
- * 停止时可整体读出复制到剪贴板，然后清空。
+ * 会话日志：每次开始连接时新建 files/logs/session-*.log，同步追加写，进程被杀也不丢。
+ * 停止不再自动复制或清空；由界面上的「获取日志」按钮把所有日志合并复制到剪贴板，
+ * 复制成功后才删除日志文件。
  */
 object Logger {
 
@@ -19,18 +20,38 @@ object Logger {
     private val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
     private var file: File? = null
 
+    private fun logDir(ctx: Context): File = File(ctx.filesDir, DIR).apply {
+        if (!exists()) mkdirs()
+    }
+
     fun init(ctx: Context) {
         synchronized(lock) {
             if (file != null) return
-            val dir = File(ctx.filesDir, DIR)
-            if (!dir.exists()) dir.mkdirs()
-            val name = "session-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date()) + ".log"
-            file = File(dir, name)
-            try {
-                file?.writeText("")
-            } catch (e: Exception) {
-                Log.w(TAG, "日志文件创建失败", e)
-            }
+            newSessionLocked(ctx)
+        }
+    }
+
+    /** 每次开始连接都新建一份日志文件，便于按会话区分 */
+    fun startNewSession(ctx: Context) {
+        synchronized(lock) {
+            newSessionLocked(ctx)
+        }
+    }
+
+    private fun newSessionLocked(ctx: Context) {
+        val dir = logDir(ctx)
+        val base = "session-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date())
+        var f = File(dir, "$base.log")
+        var index = 2
+        while (f.exists()) {
+            f = File(dir, "$base-$index.log")
+            index++
+        }
+        file = f
+        try {
+            f.writeText("")
+        } catch (e: Exception) {
+            Log.w(TAG, "日志文件创建失败", e)
         }
     }
 
@@ -59,47 +80,49 @@ object Logger {
         }
     }
 
-    fun readAll(): String {
+    /** 返回 文件数、字符数、合并文本（按文件名排序，带文件名分隔） */
+    fun readAllSessions(ctx: Context): Triple<Int, Int, String> {
         synchronized(lock) {
-            val f = file ?: return ""
-            return try {
-                f.readText()
-            } catch (_: Exception) {
-                ""
-            }
-        }
-    }
-
-    fun clear() {
-        synchronized(lock) {
-            try {
-                file?.writeText("")
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    fun path(): String = file?.absolutePath ?: ""
-
-    /** 读取最近一次不是当前会话、且有内容的日志文件，返回 文件名 to 内容 */
-    fun readLatestPrevious(ctx: Context): Pair<String, String>? {
-        synchronized(lock) {
-            val dir = File(ctx.filesDir, DIR)
-            if (!dir.exists()) return null
-            val currentName = file?.name
-            val files = dir.listFiles { f ->
-                f.isFile && f.name.startsWith("session-") && f.name.endsWith(".log")
-            } ?: return null
-            for (f in files.sortedByDescending { it.name }) {
-                if (f.name == currentName) continue
+            val files = logDir(ctx)
+                .listFiles { f -> f.isFile && f.name.startsWith("session-") && f.name.endsWith(".log") }
+                ?.sortedBy { it.name } ?: emptyList()
+            val sb = StringBuilder()
+            var used = 0
+            for (f in files) {
                 val text = try {
                     f.readText()
                 } catch (_: Exception) {
                     ""
                 }
-                if (text.isNotBlank()) return f.name to text
+                if (text.isBlank()) continue
+                used++
+                sb.append("=== ").append(f.name).append(" ===\n").append(text).append('\n')
             }
-            return null
+            return Triple(used, sb.length, sb.toString())
         }
     }
+
+    /** 复制成功后清空日志。当前正在写的文件只清空不删除，避免句柄失效 */
+    fun deleteAllSessions(ctx: Context): Int {
+        synchronized(lock) {
+            val cur = file
+            val files = logDir(ctx)
+                .listFiles { f -> f.isFile && f.name.startsWith("session-") && f.name.endsWith(".log") } ?: return 0
+            var count = 0
+            for (f in files) {
+                try {
+                    if (cur != null && f.absolutePath == cur.absolutePath) {
+                        f.writeText("")
+                        count++
+                    } else if (f.delete()) {
+                        count++
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            return count
+        }
+    }
+
+    fun path(): String = file?.absolutePath ?: ""
 }
