@@ -3,6 +3,8 @@ package caileinet.audiolink
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -30,22 +32,38 @@ class MainActivity : Activity() {
     }
 
     private lateinit var statusView: TextView
+    private lateinit var detailView: TextView
     private lateinit var ipView: EditText
-    private lateinit var startButton: Button
+    private lateinit var actionButton: Button
     private lateinit var muteCheck: CheckBox
     private val handler = Handler(Looper.getMainLooper())
 
     private val refreshTask = object : Runnable {
         override fun run() {
+            val state = CaptureService.state
             statusView.text = CaptureService.status
-            handler.postDelayed(this, 500)
+            val mute = CaptureService.muteStatus
+            detailView.text = buildString {
+                if (mute.isNotEmpty()) append(mute)
+                if (CaptureService.clockOffsetMs != 0L) {
+                    if (isNotEmpty()) append("  ")
+                    append("时钟差 ").append(CaptureService.clockOffsetMs).append(" 毫秒")
+                }
+            }
+            actionButton.text = when (state) {
+                CaptureState.IDLE, CaptureState.STOPPED -> "开始使用"
+                CaptureState.CONNECTING -> "取消连接"
+                CaptureState.STREAMING -> "停止"
+            }
+            actionButton.contentDescription = actionButton.text
+            handler.postDelayed(this, 400)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 自检残留静音：上一次可能被系统杀掉，音量停在 0
-        VolumeGuard.restore(this)
+        Logger.init(applicationContext)
+        VolumeGuard.restore(this, "应用启动自检")
         buildUi()
     }
 
@@ -59,31 +77,40 @@ class MainActivity : Activity() {
         handler.removeCallbacks(refreshTask)
     }
 
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
     private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(28), dp(20), dp(24))
         }
 
-        val title = TextView(this).apply {
+        root.addView(TextView(this).apply {
             text = getString(R.string.app_name)
             textSize = 24f
-            gravity = Gravity.START
-        }
-        root.addView(title)
+        })
 
         statusView = TextView(this).apply {
             text = CaptureService.status
             textSize = 18f
-            setPadding(0, dp(16), 0, dp(16))
+            setPadding(0, dp(16), 0, dp(4))
         }
         root.addView(statusView)
 
-        val label = TextView(this).apply {
+        detailView = TextView(this).apply {
+            text = ""
+            textSize = 15f
+            setPadding(0, 0, 0, dp(12))
+        }
+        root.addView(detailView)
+
+        root.addView(TextView(this).apply {
             text = "电脑 IP 地址"
             textSize = 16f
-        }
-        root.addView(label)
+        })
 
         ipView = EditText(this).apply {
             hint = "例如 192.168.1.100"
@@ -93,44 +120,38 @@ class MainActivity : Activity() {
         }
         root.addView(ipView)
 
-        startButton = Button(this).apply {
-            text = "开始使用"
-            textSize = 20f
-            minHeight = dp(64)
-            setOnClickListener { onStartClicked() }
-        }
-        root.addView(startButton)
-
         muteCheck = CheckBox(this).apply {
-            text = "连接成功后静音本机（实验开关）"
+            text = "连接成功后静音本机"
             textSize = 16f
             isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_MUTE, true)
         }
         root.addView(muteCheck)
 
-        val stopButton = Button(this).apply {
-            text = "停止"
-            textSize = 18f
-            minHeight = dp(56)
-            setOnClickListener {
-                startService(Intent(this@MainActivity, CaptureService::class.java)
-                    .setAction(CaptureService.ACTION_STOP))
-                statusView.announceForAccessibility("已请求停止")
-            }
+        actionButton = Button(this).apply {
+            text = "开始使用"
+            textSize = 20f
+            minHeight = dp(64)
+            setOnClickListener { onActionClicked() }
         }
-        root.addView(stopButton)
+        root.addView(actionButton)
 
-        val tip = TextView(this).apply {
-            text = "使用步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。停止或断开后手机会自动恢复声音。"
+        root.addView(TextView(this).apply {
+            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。点停止会恢复音量，并把本次日志复制到剪贴板。"
             textSize = 14f
-            setPadding(0, dp(20), 0, 0)
-        }
-        root.addView(tip)
+            setPadding(0, dp(18), 0, 0)
+        })
 
         setContentView(root)
     }
 
-    private fun onStartClicked() {
+    private fun onActionClicked() {
+        when (CaptureService.state) {
+            CaptureState.IDLE, CaptureState.STOPPED -> startFlow()
+            else -> stopAndCopyLog()
+        }
+    }
+
+    private fun startFlow() {
         val needed = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.RECORD_AUDIO)
@@ -152,11 +173,8 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERM) {
             val audioGranted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            if (audioGranted) {
-                requestProjection()
-            } else {
-                showTip("没有录音权限无法采集音频，请在系统设置里授权后重试。")
-            }
+            if (audioGranted) requestProjection()
+            else showTip("没有录音权限无法采集音频，请在系统设置里授权后重试。")
         }
     }
 
@@ -167,10 +185,14 @@ class MainActivity : Activity() {
             return
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_IP, ip).apply()
-        val manager = getSystemService(MediaProjectionManager::class.java)
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putBoolean(KEY_MUTE, muteCheck.isChecked).apply()
         try {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            @Suppress("DEPRECATION")
             startActivityForResult(manager.createScreenCaptureIntent(), REQ_PROJECTION)
         } catch (e: Exception) {
+            Logger.e("Activity", "打开授权弹窗失败", e)
             showTip("无法打开授权弹窗：" + (e.message ?: ""))
         }
     }
@@ -181,20 +203,40 @@ class MainActivity : Activity() {
         if (requestCode != REQ_PROJECTION) return
         if (resultCode != RESULT_OK || data == null) {
             statusView.announceForAccessibility("未获得投屏授权，已取消")
+            Logger.w("Activity", "用户取消了投屏授权")
             return
         }
         val ip = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_IP, "").orEmpty()
-        val mute = muteCheck.isChecked
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_MUTE, mute).apply()
         val intent = Intent(this, CaptureService::class.java).apply {
             putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
             putExtra(CaptureService.EXTRA_RESULT_DATA, data)
             putExtra(CaptureService.EXTRA_HOST, ip)
             putExtra(CaptureService.EXTRA_PORT, Protocol.PORT)
-            putExtra(CaptureService.EXTRA_MUTE, mute)
+            putExtra(CaptureService.EXTRA_MUTE, muteCheck.isChecked)
         }
         startForegroundService(intent)
         statusView.announceForAccessibility("已开始，等待电脑应答")
+    }
+
+    private fun stopAndCopyLog() {
+        startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
+        statusView.announceForAccessibility("正在停止")
+        handler.postDelayed({
+            val text = Logger.readAll()
+            if (text.isNotEmpty()) {
+                try {
+                    val cm = getSystemService(ClipboardManager::class.java)
+                    cm.setPrimaryClip(ClipData.newPlainText("PhoneAudioLink 日志", text))
+                    Logger.clear()
+                    statusView.announceForAccessibility("已停止，日志已复制到剪贴板，共 ${text.length} 字符")
+                } catch (e: Exception) {
+                    Logger.e("Activity", "复制日志失败", e)
+                    showTip("日志已停止记录，但复制到剪贴板失败。日志文件：" + Logger.path())
+                }
+            } else {
+                statusView.announceForAccessibility("已停止，本次没有日志")
+            }
+        }, 900)
     }
 
     private fun showTip(message: String) {

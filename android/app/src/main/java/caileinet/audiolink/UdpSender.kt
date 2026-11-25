@@ -8,12 +8,12 @@ import kotlin.random.Random
 
 /**
  * UDP 发送端：先握手，握手应答到达后才算连通。
- * 连通后由调用方静音；连续 3 秒收不到 PC 的任何包即判定断线。
+ * 应答里带 PC 墙钟，用于算两端时钟差；连续 3 秒收不到 PC 任何包即判定断线。
  */
 class UdpSender(
     private val host: String,
     private val port: Int,
-    private val onConnected: () -> Unit,
+    private val onConnected: (pcClockMs: Long) -> Unit,
     private val onDisconnected: (String) -> Unit,
 ) {
     private val socket = DatagramSocket()
@@ -28,17 +28,26 @@ class UdpSender(
 
     private var seq = 0
     private var address: InetAddress? = null
+    private var sentPackets = 0L
+    private var sendErrors = 0L
 
-    private val helloText =
-        "${Protocol.SAMPLE_RATE},${Protocol.CHANNELS},${Protocol.BITS},1.0.0,${android.os.Build.MODEL}"
+    private val helloText = buildString {
+        append(Protocol.SAMPLE_RATE).append(',')
+        append(Protocol.CHANNELS).append(',')
+        append(Protocol.BITS).append(",1.0.0,")
+        append(android.os.Build.MODEL).append(',')
+        append(System.currentTimeMillis())
+    }
 
     fun start() {
         try {
             address = InetAddress.getByName(host)
         } catch (e: Exception) {
+            Logger.e("Udp", "IP 解析失败 $host", e)
             onDisconnected("IP 地址无效：$host")
             return
         }
+        Logger.i("Udp", "开始发送 目标=$host:$port 会话=$sessionId")
         Thread({ receiveLoop() }, "dbao-rx").apply { isDaemon = true }.start()
         Thread({ helloLoop() }, "dbao-hello").apply { isDaemon = true }.start()
         Thread({ keepAliveLoop() }, "dbao-ka").apply { isDaemon = true }.start()
@@ -47,13 +56,20 @@ class UdpSender(
 
     private fun nowUs() = SystemClock.elapsedRealtimeNanos() / 1000
 
-    private fun sendRaw(bytes: ByteArray) {
-        val addr = address ?: return
-        try {
+    private fun sendRaw(bytes: ByteArray): Boolean {
+        val addr = address ?: return false
+        return try {
             synchronized(lock) {
                 socket.send(DatagramPacket(bytes, bytes.size, addr, port))
             }
-        } catch (_: Exception) {
+            sentPackets++
+            true
+        } catch (e: Exception) {
+            sendErrors++
+            if (sendErrors == 1L || sendErrors % 100 == 0L) {
+                Logger.w("Udp", "发送失败 $sendErrors 次：${e.javaClass.simpleName} ${e.message}")
+            }
+            false
         }
     }
 
@@ -66,9 +82,13 @@ class UdpSender(
         while (running && !connected && attempts < 12) {
             sendRaw(hello)
             attempts++
+            if (attempts == 1 || attempts % 4 == 0) {
+                Logger.i("Udp", "发送握手，第 $attempts 次")
+            }
             Thread.sleep(500)
         }
         if (running && !connected) {
+            Logger.w("Udp", "握手超时，PC 未响应")
             onDisconnected("PC 未响应，请检查 IP、防火墙与同一局域网")
         }
     }
@@ -83,22 +103,26 @@ class UdpSender(
                 if (parsed.sessionId != sessionId) continue
                 when (parsed.type) {
                     Protocol.TYPE_HELLO_ACK -> {
-                        if (!connected) {
-                            connected = true
-                            lastRxMs = SystemClock.elapsedRealtime()
-                            onConnected()
-                        } else {
-                            lastRxMs = SystemClock.elapsedRealtime()
+                        val first = !connected
+                        connected = true
+                        lastRxMs = SystemClock.elapsedRealtime()
+                        if (first) {
+                            val parts = parsed.payloadText.split(',')
+                            val pcClock = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                            Logger.i("Udp", "收到握手应答：${parsed.payloadText}")
+                            onConnected(pcClock)
                         }
                     }
                     Protocol.TYPE_KEEPALIVE -> lastRxMs = SystemClock.elapsedRealtime()
                     Protocol.TYPE_BYE -> {
+                        Logger.w("Udp", "PC 发来结束包")
                         if (running) onDisconnected("PC 端已停止")
                     }
                     else -> {}
                 }
             } catch (e: Exception) {
                 if (!running) return
+                Logger.w("Udp", "接收异常：${e.javaClass.simpleName} ${e.message}")
                 Thread.sleep(50)
             }
         }
@@ -123,13 +147,13 @@ class UdpSender(
             val now = SystemClock.elapsedRealtime()
             if (now - lastRxMs > 3000) {
                 connected = false
+                Logger.w("Udp", "3 秒未收到 PC 数据，判定断线。已发 ${sentPackets} 包，失败 ${sendErrors} 次")
                 onDisconnected("连接超时，3 秒未收到 PC 数据")
                 return
             }
         }
     }
 
-    /** 仅在连通后发送音频；未连通时丢弃，避免把数据灌给未知对端。 */
     fun sendAudio(pcm: ByteArray, length: Int) {
         if (!connected || disposed) return
         val payload = if (length == pcm.size) pcm else pcm.copyOfRange(0, length)
@@ -143,6 +167,7 @@ class UdpSender(
         if (disposed) return
         disposed = true
         running = false
+        Logger.i("Udp", "停止发送。累计发 ${sentPackets} 包，失败 ${sendErrors} 次，音频包 ${seq} 个")
         if (connected) {
             sendRaw(Protocol.build(Protocol.TYPE_BYE, 0, nowUs(), sessionId))
         }

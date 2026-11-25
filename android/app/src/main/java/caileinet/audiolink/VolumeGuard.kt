@@ -4,50 +4,106 @@ import android.content.Context
 import android.media.AudioManager
 
 /**
- * 音量守卫：只有确认连通后才静音，任何可能的退出路径都要恢复。
- * 状态持久化，避免进程被杀后音量停在 0。
+ * 音量守卫。串音与恢复都必须可追溯、可回滚：
+ * - 静音前把原值、上限、我们设置的值写入持久化（同步提交，防止进程被杀时丢失）；
+ * - 静音后立即回读校验，失败就回滚标记并报告；
+ * - 恢复时如果当前值不是我们设的 0（说明用户手动改过），只清标记不覆盖用户操作。
  */
 object VolumeGuard {
 
     private const val PREFS = "audiolink_volume"
     private const val KEY_MUTED = "muted"
     private const val KEY_ORIGINAL = "original"
+    private const val KEY_MAX = "max"
     private const val KEY_LAST_ALIVE = "lastAlive"
+    private const val KEY_MUTED_AT = "mutedAt"
+
+    enum class MuteResult { MUTED, ALREADY_SILENT, FAILED }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    private fun audio(ctx: Context) =
-        ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private fun audio(ctx: Context) = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-    /** 静音，返回是否真的接管了音量。原本就是 0 时不接管，避免误恢复成有声。 */
-    fun mute(ctx: Context): Boolean {
+    fun mute(ctx: Context): MuteResult {
         val am = audio(ctx)
         return try {
             val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            if (current <= 0) return false
-            prefs(ctx).edit()
-                .putBoolean(KEY_MUTED, true)
-                .putInt(KEY_ORIGINAL, current)
-                .putLong(KEY_LAST_ALIVE, System.currentTimeMillis())
-                .apply()
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (current <= 0) {
+                Logger.i("Volume", "当前已经是静音（0/$max），不接管")
+                return MuteResult.ALREADY_SILENT
+            }
+            booleanCommit(ctx, true, current, max)
             am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-            true
+            val readback = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            Logger.i("Volume", "静音：原值 $current/$max，设置 0，回读 $readback")
+            if (readback != 0) {
+                booleanCommit(ctx, false, 0, max)
+                Logger.w("Volume", "静音失败，系统拒绝把音量压到 0")
+                MuteResult.FAILED
+            } else {
+                MuteResult.MUTED
+            }
         } catch (e: Exception) {
-            false
+            Logger.e("Volume", "静音异常", e)
+            try {
+                booleanCommit(ctx, false, 0, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            } catch (_: Exception) {
+            }
+            MuteResult.FAILED
         }
     }
 
-    fun restore(ctx: Context) {
-        val p = prefs(ctx)
-        if (!p.getBoolean(KEY_MUTED, false)) return
-        val original = p.getInt(KEY_ORIGINAL, 0)
-        try {
-            if (original > 0) {
-                audio(ctx).setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
-            }
-        } catch (_: Exception) {
+    private fun booleanCommit(ctx: Context, muted: Boolean, original: Int, max: Int) {
+        val editor = prefs(ctx).edit()
+        if (muted) {
+            editor.putBoolean(KEY_MUTED, true)
+                .putInt(KEY_ORIGINAL, original)
+                .putInt(KEY_MAX, max)
+                .putLong(KEY_MUTED_AT, System.currentTimeMillis())
+        } else {
+            editor.putBoolean(KEY_MUTED, false)
+                .remove(KEY_ORIGINAL)
+                .remove(KEY_MAX)
         }
-        p.edit().putBoolean(KEY_MUTED, false).remove(KEY_ORIGINAL).apply()
+        // 同步提交：进程被强杀时也不能丢
+        editor.commit()
+    }
+
+    /** @return 恢复到的音量，未做恢复返回 -1 */
+    fun restore(ctx: Context, reason: String): Int {
+        val p = prefs(ctx)
+        if (!p.getBoolean(KEY_MUTED, false)) return -1
+        val am = audio(ctx)
+        return try {
+            val original = p.getInt(KEY_ORIGINAL, 0)
+            val max = p.getInt(KEY_MAX, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val valid = original in 1..max
+            if (current != 0) {
+                Logger.w("Volume", "恢复跳过：当前已是 $current，用户手动改过。原因 $reason")
+                clearFlag(ctx)
+                return -1
+            }
+            if (!valid) {
+                Logger.w("Volume", "恢复跳过：记录的原值 $original 不合法（上限 $max）。原因 $reason")
+                clearFlag(ctx)
+                return -1
+            }
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
+            val readback = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            Logger.i("Volume", "恢复：设置 $original/$max，回读 $readback。原因 $reason")
+            clearFlag(ctx)
+            readback
+        } catch (e: Exception) {
+            Logger.e("Volume", "恢复异常", e)
+            clearFlag(ctx)
+            -1
+        }
+    }
+
+    private fun clearFlag(ctx: Context) {
+        prefs(ctx).edit().putBoolean(KEY_MUTED, false).remove(KEY_ORIGINAL).remove(KEY_MAX).commit()
     }
 
     fun isMuted(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_MUTED, false)
@@ -57,4 +113,6 @@ object VolumeGuard {
     }
 
     fun lastAlive(ctx: Context): Long = prefs(ctx).getLong(KEY_LAST_ALIVE, 0L)
+
+    fun mutedAt(ctx: Context): Long = prefs(ctx).getLong(KEY_MUTED_AT, 0L)
 }

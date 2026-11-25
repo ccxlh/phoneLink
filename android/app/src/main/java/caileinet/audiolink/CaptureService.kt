@@ -7,8 +7,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
@@ -19,13 +21,14 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.util.Log
+import android.os.SystemClock
+import android.provider.Settings
+
+enum class CaptureState { IDLE, CONNECTING, STREAMING, STOPPED }
 
 class CaptureService : Service() {
 
     companion object {
-        private const val TAG = "PhoneAudioLink"
-
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_RESULT_DATA = "resultData"
         const val EXTRA_HOST = "host"
@@ -36,8 +39,14 @@ class CaptureService : Service() {
         const val CHANNEL_ID = "capture"
         const val NOTIF_ID = 1001
 
-        @Volatile
-        var status: String = "未开始"
+        @Volatile var state: CaptureState = CaptureState.IDLE
+            private set
+        @Volatile var status: String = "未开始"
+            private set
+        @Volatile var muteStatus: String = ""
+            private set
+        /** PC 墙钟减手机墙钟，毫秒 */
+        @Volatile var clockOffsetMs: Long = 0
             private set
     }
 
@@ -47,10 +56,12 @@ class CaptureService : Service() {
     private var captureThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var volumeObserver: ContentObserver? = null
     private val handler = Handler(Looper.getMainLooper())
 
     @Volatile private var running = false
     @Volatile private var cleaning = false
+    @Volatile private var lastEnforceMs = 0L
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
@@ -64,13 +75,13 @@ class CaptureService : Service() {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            // 用户从系统快捷设置撤掉投屏，或系统回收：必须立即恢复音量
             stopAll("投影被系统停止")
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        Logger.init(applicationContext)
         createChannel()
     }
 
@@ -80,14 +91,15 @@ class CaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        // 服务被系统重启但拿不到投影令牌，无法采集，先恢复音量再退出
         if (intent == null || !intent.hasExtra(EXTRA_RESULT_DATA)) {
-            Log.w(TAG, "服务启动缺少投影令牌，恢复音量后退出")
-            VolumeGuard.restore(this)
+            Logger.w("Service", "启动缺少投影令牌，恢复音量后退出")
+            VolumeGuard.restore(this, "服务被重启但无令牌")
+            state = CaptureState.IDLE
             stopSelf()
             return START_NOT_STICKY
         }
 
+        Logger.init(applicationContext)
         val host = intent.getStringExtra(EXTRA_HOST) ?: ""
         val port = intent.getIntExtra(EXTRA_PORT, Protocol.PORT)
         val muteOnConnect = intent.getBooleanExtra(EXTRA_MUTE, true)
@@ -100,6 +112,10 @@ class CaptureService : Service() {
         }
 
         startForegroundCompat("正在连接 $host")
+        state = CaptureState.CONNECTING
+        status = "正在连接 $host"
+        muteStatus = ""
+        Logger.i("Service", "启动 目标=$host:$port 连接后静音=$muteOnConnect")
 
         if (resultData == null) {
             stopAll("投影数据缺失")
@@ -122,12 +138,12 @@ class CaptureService : Service() {
             }
             projection = proj
             proj.registerCallback(projectionCallback, handler)
-            // Android 14 起每个投影实例必须且只能创建一次虚拟显示
             proj.createVirtualDisplay(
                 "dbao-audio", 2, 2, 160,
                 android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 null, null, null
             )
+            Logger.i("Capture", "投影已建立")
 
             val config = AudioPlaybackCaptureConfiguration.Builder(proj)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -161,44 +177,60 @@ class CaptureService : Service() {
             }
             record = rec
             rec.startRecording()
+            Logger.i("Capture", "采集开始 48k/2ch/16bit，最小缓冲 $minBuf，实际 $bufferBytes")
 
             val udp = UdpSender(
                 host = host,
                 port = port,
-                onConnected = {
-                    // 只有 PC 确认握手成功才静音；实验开关可关闭，用于验证静音是否影响捕获电平
+                onConnected = { pcClockMs ->
+                    clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
+                    Logger.i("Sync", "PC 墙钟 $pcClockMs，手机 ${System.currentTimeMillis()}，差值 ${clockOffsetMs}ms")
                     if (muteOnConnect) {
-                        val muted = VolumeGuard.mute(this)
-                        status = if (muted) "已连接 $host，已静音本机" else "已连接 $host"
+                        when (VolumeGuard.mute(this)) {
+                            VolumeGuard.MuteResult.MUTED -> {
+                                muteStatus = "已静音本机"
+                                lastEnforceMs = SystemClock.elapsedRealtime()
+                                startVolumeGuard()
+                            }
+                            VolumeGuard.MuteResult.ALREADY_SILENT -> {
+                                muteStatus = "本机原本静音"
+                            }
+                            VolumeGuard.MuteResult.FAILED -> {
+                                muteStatus = "静音失败，系统拒绝"
+                            }
+                        }
                     } else {
-                        status = "已连接 $host，未静音本机"
+                        muteStatus = "未静音（手动关闭）"
                     }
-                    updateNotification(status)
+                    state = CaptureState.STREAMING
+                    status = "已连接 $host"
+                    updateNotification("$status，$muteStatus")
                     AlarmScheduler.schedule(this)
                 },
-                onDisconnected = { reason ->
-                    stopAll(reason)
-                }
+                onDisconnected = { reason -> stopAll(reason) }
             )
             sender = udp
             udp.start()
 
             running = true
-            status = "正在连接 $host"
-            updateNotification(status)
-
             captureThread = Thread({
                 val buf = ByteArray(Protocol.FRAME_BYTES)
+                var readErrors = 0
                 while (running) {
                     val n = try {
                         rec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
                     } catch (e: Exception) {
-                        if (running) Log.w(TAG, "读取失败：" + e.message)
+                        if (running) Logger.e("Capture", "读取失败", e)
                         -1
                     }
                     if (n > 0) {
                         udp.sendAudio(buf, n)
+                        readErrors = 0
                     } else if (n < 0) {
+                        readErrors++
+                        if (readErrors == 1 || readErrors % 50 == 0) {
+                            Logger.w("Capture", "读取返回 $n（累计 $readErrors 次）")
+                        }
                         Thread.sleep(20)
                     }
                 }
@@ -206,9 +238,50 @@ class CaptureService : Service() {
             captureThread?.start()
 
         } catch (e: Exception) {
-            Log.e(TAG, "启动采集失败", e)
+            Logger.e("Service", "启动采集失败", e)
             stopAll("启动失败：" + (e.message ?: ""))
         }
+    }
+
+    /** 连接期间守护媒体音量：被外部改回非零就立即压回 0。 */
+    private fun startVolumeGuard() {
+        if (volumeObserver != null) return
+        val observer = object : ContentObserver(handler) {
+            override fun onChange(selfChange: Boolean) {
+                enforceMute()
+            }
+        }
+        try {
+            contentResolver.registerContentObserver(
+                Settings.System.getUriFor("volume_music"), false, observer
+            )
+            volumeObserver = observer
+            Logger.i("Volume", "音量守卫已注册")
+        } catch (e: Exception) {
+            Logger.e("Volume", "音量守卫注册失败", e)
+        }
+    }
+
+    private fun stopVolumeGuard() {
+        val observer = volumeObserver ?: return
+        try {
+            contentResolver.unregisterContentObserver(observer)
+        } catch (_: Exception) {
+        }
+        volumeObserver = null
+        Logger.i("Volume", "音量守卫已注销")
+    }
+
+    private fun enforceMute() {
+        if (!running || !VolumeGuard.isMuted(this)) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastEnforceMs < 400) return
+        val am = getSystemService(AudioManager::class.java)
+        val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        if (current == 0) return
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+        lastEnforceMs = now
+        Logger.w("Volume", "检测到音量被改到 $current，已压回 0")
     }
 
     private fun stopAll(reason: String) {
@@ -216,8 +289,11 @@ class CaptureService : Service() {
         cleaning = true
         running = false
 
+        Logger.i("Service", "停止：$reason")
+
         handler.removeCallbacks(heartbeatTask)
         AlarmScheduler.cancel(this)
+        stopVolumeGuard()
 
         try {
             sender?.stop()
@@ -249,12 +325,13 @@ class CaptureService : Service() {
         } catch (_: Exception) {
         }
 
-        // 任何退出路径都恢复音量
-        VolumeGuard.restore(this)
+        val restored = VolumeGuard.restore(this, reason)
         releaseLocks()
 
+        state = CaptureState.STOPPED
         status = "已停止：" + reason
-        Log.i(TAG, "停止：" + reason)
+        muteStatus = if (restored >= 0) "音量已恢复到 $restored" else ""
+        Logger.i("Service", "已停止，恢复音量结果 $restored")
         stopForegroundCompat()
         stopSelf()
         cleaning = false
@@ -284,8 +361,9 @@ class CaptureService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
+            Logger.i("Service", "已持有 CPU 与 Wi-Fi 锁")
         } catch (e: Exception) {
-            Log.w(TAG, "获取锁失败：" + e.message)
+            Logger.e("Service", "获取锁失败", e)
         }
     }
 
@@ -327,10 +405,7 @@ class CaptureService : Service() {
     private fun startForegroundCompat(text: String) {
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                NOTIF_ID, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
             startForeground(NOTIF_ID, notification)
         }
