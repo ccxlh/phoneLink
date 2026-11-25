@@ -11,6 +11,8 @@ public enum PacketType : byte
     HelloAck = 0x02,
     KeepAlive = 0x03,
     Bye = 0x04,
+    Discover = 0x05,
+    Announce = 0x06,
 }
 
 public sealed class Packet

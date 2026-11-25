@@ -51,6 +51,7 @@ internal static class Program
         foreach (var ip in GetLocalIPv4())
             Log.I("Start", "本机 IPv4 " + ip);
         LogDevice();
+        Log.I("Start", "支持手机端自动发现：同一局域网内收到发现请求即应答机器名与端口");
         Log.I("Start", "等待手机连接……");
 
         var buffer = new JitterBuffer(SampleRate, Channels, BitsPerSample, 200);
@@ -58,7 +59,7 @@ internal static class Program
         CreateOutput();
 
         using var udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
-        _ = Task.Run(() => ReceiveLoop(udp, buffer));
+        _ = Task.Run(() => ReceiveLoop(udp, buffer, port));
         _ = Task.Run(() => HeartbeatLoop(udp));
 
         var lastReport = DateTime.Now;
@@ -158,7 +159,7 @@ internal static class Program
         CreateOutput();
     }
 
-    private static async Task ReceiveLoop(UdpClient udp, JitterBuffer buffer)
+    private static async Task ReceiveLoop(UdpClient udp, JitterBuffer buffer, int port)
     {
         while (true)
         {
@@ -217,6 +218,10 @@ internal static class Program
                     if (packet.SessionId == _sessionId) _lastPacket = DateTime.Now;
                     break;
 
+                case PacketType.Discover:
+                    HandleDiscover(udp, result, port);
+                    break;
+
                 case PacketType.Bye:
                     if (packet.SessionId == _sessionId)
                     {
@@ -226,6 +231,21 @@ internal static class Program
                     }
                     break;
             }
+        }
+    }
+
+    private static void HandleDiscover(UdpClient udp, UdpReceiveResult result, int port)
+    {
+        var text = $"{Environment.MachineName},{port},1.0.0";
+        var announce = Protocol.Build(PacketType.Announce, 0, NowUs(), 0, Encoding.UTF8.GetBytes(text));
+        try
+        {
+            _ = udp.SendAsync(announce, announce.Length, result.RemoteEndPoint);
+            Log.I("Discover", $"收到发现请求 {result.RemoteEndPoint}，已应答 {text}");
+        }
+        catch (Exception ex)
+        {
+            Log.W("Discover", "应答发现请求失败：" + ex.Message);
         }
     }
 
