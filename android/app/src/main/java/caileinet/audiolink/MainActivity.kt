@@ -13,6 +13,7 @@ import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -22,6 +23,7 @@ class MainActivity : Activity() {
     companion object {
         private const val PREFS = "audiolink"
         private const val KEY_IP = "host"
+        private const val KEY_MUTE = "mute_on_connect"
         private const val REQ_PERM = 1001
         private const val REQ_PROJECTION = 1002
         private val IP_PATTERN = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
@@ -30,6 +32,7 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var ipView: EditText
     private lateinit var startButton: Button
+    private lateinit var muteCheck: CheckBox
     private val handler = Handler(Looper.getMainLooper())
 
     private val refreshTask = object : Runnable {
@@ -97,6 +100,13 @@ class MainActivity : Activity() {
             setOnClickListener { onStartClicked() }
         }
         root.addView(startButton)
+
+        muteCheck = CheckBox(this).apply {
+            text = "连接成功后静音本机（实验开关）"
+            textSize = 16f
+            isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_MUTE, true)
+        }
+        root.addView(muteCheck)
 
         val stopButton = Button(this).apply {
             text = "停止"
@@ -174,11 +184,14 @@ class MainActivity : Activity() {
             return
         }
         val ip = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_IP, "").orEmpty()
+        val mute = muteCheck.isChecked
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_MUTE, mute).apply()
         val intent = Intent(this, CaptureService::class.java).apply {
             putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
             putExtra(CaptureService.EXTRA_RESULT_DATA, data)
             putExtra(CaptureService.EXTRA_HOST, ip)
             putExtra(CaptureService.EXTRA_PORT, Protocol.PORT)
+            putExtra(CaptureService.EXTRA_MUTE, mute)
         }
         startForegroundService(intent)
         statusView.announceForAccessibility("已开始，等待电脑应答")

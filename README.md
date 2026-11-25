@@ -32,8 +32,10 @@ dotnet build pc/PhoneAudioLink.Pc/PhoneAudioLink.Pc.csproj -c Release
 Android 端（需 JDK 21 与 Android SDK，路径写在 `android/local.properties`）：
 
 ```
+set JAVA_HOME=D:\AI\VisualStudio\Shared\Android\openjdk\jdk-21.0.8
+set GRADLE_USER_HOME=D:\AI\gradle-home
 cd android
-../tools/gradle-8.13/bin/gradle assembleDebug
+D:\AI\gradle-8.14\bin\gradle.bat assembleDebug
 ```
 
 ## M0 使用步骤

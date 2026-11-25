@@ -30,6 +30,7 @@ class CaptureService : Service() {
         const val EXTRA_RESULT_DATA = "resultData"
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
+        const val EXTRA_MUTE = "mute"
 
         const val ACTION_STOP = "caileinet.audiolink.STOP"
         const val CHANNEL_ID = "capture"
@@ -89,6 +90,7 @@ class CaptureService : Service() {
 
         val host = intent.getStringExtra(EXTRA_HOST) ?: ""
         val port = intent.getIntExtra(EXTRA_PORT, Protocol.PORT)
+        val muteOnConnect = intent.getBooleanExtra(EXTRA_MUTE, true)
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -105,12 +107,12 @@ class CaptureService : Service() {
         }
 
         acquireLocks()
-        beginCapture(resultCode, resultData, host, port)
+        beginCapture(resultCode, resultData, host, port, muteOnConnect)
         handler.post(heartbeatTask)
         return START_NOT_STICKY
     }
 
-    private fun beginCapture(resultCode: Int, resultData: Intent, host: String, port: Int) {
+    private fun beginCapture(resultCode: Int, resultData: Intent, host: String, port: Int, muteOnConnect: Boolean) {
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
             val proj = manager.getMediaProjection(resultCode, resultData)
@@ -164,9 +166,13 @@ class CaptureService : Service() {
                 host = host,
                 port = port,
                 onConnected = {
-                    // 只有 PC 确认握手成功才静音
-                    val muted = VolumeGuard.mute(this)
-                    status = if (muted) "已连接 $host，已静音本机" else "已连接 $host"
+                    // 只有 PC 确认握手成功才静音；实验开关可关闭，用于验证静音是否影响捕获电平
+                    if (muteOnConnect) {
+                        val muted = VolumeGuard.mute(this)
+                        status = if (muted) "已连接 $host，已静音本机" else "已连接 $host"
+                    } else {
+                        status = "已连接 $host，未静音本机"
+                    }
                     updateNotification(status)
                     AlarmScheduler.schedule(this)
                 },
