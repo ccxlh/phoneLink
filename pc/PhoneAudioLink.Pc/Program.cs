@@ -66,10 +66,18 @@ internal static class Program
         _ = Task.Run(() => HeartbeatLoop(udp));
 
         var lastReport = DateTime.Now;
+        var lastOutputRetry = DateTime.Now;
         while (true)
         {
             await Task.Delay(200);
             var now = DateTime.Now;
+
+            // 输出启动失败（如设备被独占、默认设备缺失）时每秒重试，否则永远无声
+            if (_output == null && (now - lastOutputRetry).TotalSeconds >= 1)
+            {
+                lastOutputRetry = now;
+                CreateOutput();
+            }
 
             if (_streaming && (now - _lastPacket).TotalSeconds > 3)
             {
@@ -290,6 +298,10 @@ internal static class Program
             _lastSeq = -1;
             _lostPackets = 0;
             _audioPackets = 0;
+            // 接收间隔统计按会话清零，避免上一会话的旧空档抬高本会话的自适应水位
+            _lastAudioRecv = DateTime.MinValue;
+            _recvGapOver40 = 0;
+            _recvMaxGapMs = 0;
 
             var parts = info.Split(',');
             _phoneWallMs = parts.Length >= 6 ? (long.TryParse(parts[5], out var t) ? t : 0) : 0;

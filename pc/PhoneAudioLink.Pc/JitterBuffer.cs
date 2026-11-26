@@ -44,22 +44,22 @@ public sealed class JitterBuffer
     public void Write(byte[] data)
     {
         if (data.Length == 0) return;
+        if (data.Length > _ring.Length) return; // 单包超过整个缓冲容量，直接丢弃
         lock (_lock)
         {
             TotalWrittenBytes += data.Length;
             var limit = _ring.Length - data.Length;
-            if (_count > limit)
+            // 超容量时每次丢一半的超出量，避免一次丢掉几十上百毫秒造成明显断裂；
+            // 必须循环到确实腾出空间为止，否则大负载包会把环形缓冲写穿
+            while (_count > limit)
             {
-                // 超容量时先丢一半的超出量，避免一次丢掉几十上百毫秒造成明显断裂
                 var target = Math.Min(BytesPerMs * TargetMs, limit);
                 var excess = _count - target;
                 var drop = Math.Max(excess / 2, _bytesPerFrame);
-                if (drop > 0)
-                {
-                    Advance(drop);
-                    DroppedBytes += drop;
-                    OverrunDrops++;
-                }
+                var dropped = Advance(drop);
+                if (dropped <= 0) break;
+                DroppedBytes += dropped;
+                OverrunDrops++;
             }
 
             var remaining = data.Length;
@@ -101,12 +101,13 @@ public sealed class JitterBuffer
         }
     }
 
-    private void Advance(int bytes)
+    private int Advance(int bytes)
     {
         var n = Math.Min(bytes, _count);
-        if (n <= 0) return;
+        if (n <= 0) return 0;
         _readPos = (_readPos + n) % _ring.Length;
         _count -= n;
+        return n;
     }
 
     public void Clear()
