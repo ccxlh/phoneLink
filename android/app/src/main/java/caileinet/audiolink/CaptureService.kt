@@ -35,6 +35,13 @@ class CaptureService : Service() {
         const val EXTRA_PORT = "port"
         const val EXTRA_MUTE = "mute"
         const val EXTRA_KEEP_AWAKE = "keepAwake"
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_TARGET_NAME = "targetName"
+        const val EXTRA_DLNA_CONTROL = "dlnaControl"
+
+        const val MODE_PC = "pc"
+        const val MODE_DLNA = "dlna"
+        const val MODE_AIRPLAY = "airplay"
 
         const val ACTION_STOP = "caileinet.audiolink.STOP"
         const val EXTRA_STOP_REASON = "stopReason"
@@ -54,8 +61,11 @@ class CaptureService : Service() {
 
     private var projection: MediaProjection? = null
     private var record: AudioRecord? = null
-    private var sender: UdpSender? = null
+    private var sender: AudioTransport? = null
     private var captureThread: Thread? = null
+    private var mode = MODE_PC
+    private var targetName = ""
+    private var dlnaControl = ""
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var screenLock: PowerManager.WakeLock? = null
@@ -109,6 +119,10 @@ class CaptureService : Service() {
         val port = intent.getIntExtra(EXTRA_PORT, Protocol.PORT)
         val muteOnConnect = intent.getBooleanExtra(EXTRA_MUTE, true)
         keepAwakeRequested = intent.getBooleanExtra(EXTRA_KEEP_AWAKE, true)
+        mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_PC
+        targetName = intent.getStringExtra(EXTRA_TARGET_NAME) ?: ""
+        dlnaControl = intent.getStringExtra(EXTRA_DLNA_CONTROL) ?: ""
+        val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -117,11 +131,11 @@ class CaptureService : Service() {
             intent.getParcelableExtra(EXTRA_RESULT_DATA)
         }
 
-        startForegroundCompat("正在连接 $host")
+        startForegroundCompat("正在连接 $displayName")
         state = CaptureState.CONNECTING
-        status = "正在连接 $host"
+        status = "正在连接 $displayName"
         muteStatus = ""
-        Logger.i("Service", "启动 目标=$host:$port 连接后静音=$muteOnConnect")
+        Logger.i("Service", "启动 模式=$mode 目标=$displayName($host:$port) 连接后静音=$muteOnConnect")
 
         if (resultData == null) {
             stopAll("投影数据缺失")
@@ -157,18 +171,22 @@ class CaptureService : Service() {
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                 .build()
 
+            // AirPlay（RAOP）标准采样率 44100、每包 352 帧；其余模式沿用 48k/5ms
+            val sampleRate = if (mode == MODE_AIRPLAY) 44100 else Protocol.SAMPLE_RATE
+            val frameBytes = if (mode == MODE_AIRPLAY) 352 * 4 else Protocol.FRAME_BYTES
+
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(Protocol.SAMPLE_RATE)
+                .setSampleRate(sampleRate)
                 .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                 .build()
 
             val minBuf = AudioRecord.getMinBufferSize(
-                Protocol.SAMPLE_RATE,
+                sampleRate,
                 AudioFormat.CHANNEL_IN_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             )
-            val bufferBytes = maxOf(minBuf * 4, Protocol.FRAME_BYTES * 20)
+            val bufferBytes = maxOf(minBuf * 4, frameBytes * 20)
 
             val rec = AudioRecord.Builder()
                 .setAudioPlaybackCaptureConfig(config)
@@ -183,45 +201,48 @@ class CaptureService : Service() {
             }
             record = rec
             rec.startRecording()
-            Logger.i("Capture", "采集开始 48k/2ch/16bit，最小缓冲 $minBuf，实际 $bufferBytes")
+            Logger.i("Capture", "采集开始 ${sampleRate}Hz/2ch/16bit，最小缓冲 $minBuf，实际 $bufferBytes")
 
-            val udp = UdpSender(
-                host = host,
-                port = port,
-                onConnected = { pcClockMs ->
-                    clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
+            val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
+            val onConnectedCb: (Long) -> Unit = { pcClockMs ->
+                clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
+                if (pcClockMs > 0) {
                     Logger.i("Sync", "PC 墙钟 $pcClockMs，手机 ${System.currentTimeMillis()}，差值 ${clockOffsetMs}ms")
-                    if (muteOnConnect) {
-                        when (VolumeGuard.mute(this)) {
-                            VolumeGuard.MuteResult.MUTED -> {
-                                muteStatus = "已静音本机"
-                                lastEnforceMs = SystemClock.elapsedRealtime()
-                                startVolumeGuard()
-                            }
-                            VolumeGuard.MuteResult.ALREADY_SILENT -> {
-                                muteStatus = "本机原本静音"
-                            }
-                            VolumeGuard.MuteResult.FAILED -> {
-                                muteStatus = "静音失败，系统拒绝"
-                            }
+                }
+                if (muteOnConnect) {
+                    when (VolumeGuard.mute(this)) {
+                        VolumeGuard.MuteResult.MUTED -> {
+                            muteStatus = "已静音本机"
+                            lastEnforceMs = SystemClock.elapsedRealtime()
+                            startVolumeGuard()
                         }
-                    } else {
-                        muteStatus = "未静音（手动关闭）"
+                        VolumeGuard.MuteResult.ALREADY_SILENT -> {
+                            muteStatus = "本机原本静音"
+                        }
+                        VolumeGuard.MuteResult.FAILED -> {
+                            muteStatus = "静音失败，系统拒绝"
+                        }
                     }
-                    if (keepAwakeRequested) acquireScreenLock()
-                    state = CaptureState.STREAMING
-                    status = "已连接 $host"
-                    updateNotification("$status，$muteStatus")
-                    AlarmScheduler.schedule(this)
-                },
-                onDisconnected = { reason -> stopAll(reason) }
-            )
-            sender = udp
-            udp.start()
+                } else {
+                    muteStatus = "未静音（手动关闭）"
+                }
+                if (keepAwakeRequested) acquireScreenLock()
+                state = CaptureState.STREAMING
+                status = "已连接 $displayName"
+                updateNotification("$status，$muteStatus")
+                AlarmScheduler.schedule(this)
+            }
+            val transport: AudioTransport = when (mode) {
+                MODE_DLNA -> DlnaSender(host, port, dlnaControl, displayName, onConnectedCb) { reason -> stopAll(reason) }
+                MODE_AIRPLAY -> RaopSender(host, port, onConnectedCb) { reason -> stopAll(reason) }
+                else -> UdpSender(host, port, onConnectedCb) { reason -> stopAll(reason) }
+            }
+            sender = transport
+            transport.start()
 
             running = true
             captureThread = Thread({
-                val buf = ByteArray(Protocol.FRAME_BYTES)
+                val buf = ByteArray(frameBytes)
                 var readErrors = 0
                 var lastReadMs = 0L
                 var maxReadGapMs = 0L
@@ -244,7 +265,7 @@ class CaptureService : Service() {
                         }
                         lastReadMs = nowMs
                         readsInWindow++
-                        udp.sendAudio(buf, n)
+                        transport.sendAudio(buf, n)
                         readErrors = 0
                         if (nowMs - lastReportMs >= 2000) {
                             Logger.i(

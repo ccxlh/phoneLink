@@ -17,10 +17,14 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 
 class MainActivity : Activity() {
@@ -44,9 +48,29 @@ class MainActivity : Activity() {
     private lateinit var muteCheck: CheckBox
     private lateinit var wakeCheck: CheckBox
     private lateinit var setupView: TextView
+    private lateinit var genericStatusView: TextView
+    private lateinit var genericStopButton: Button
+    private lateinit var dlnaButton: Button
+    private lateinit var airplayButton: Button
+    private lateinit var pcPage: View
+    private lateinit var genericPage: View
+    private lateinit var pcTabButton: Button
+    private lateinit var genericTabButton: Button
     private var foundHost: String? = null
     private var foundPort = Protocol.PORT
     private val handler = Handler(Looper.getMainLooper())
+
+    /** 通用连接目标：一个协议一个入口，选中设备后按该协议发起连接 */
+    private data class GenericTarget(
+        val mode: String,
+        val name: String,
+        val host: String,
+        val port: Int,
+        val control: String,
+    )
+
+    private var pendingGeneric: GenericTarget? = null
+    private var afterPermission: (() -> Unit)? = null
 
     private val refreshTask = object : Runnable {
         override fun run() {
@@ -66,6 +90,9 @@ class MainActivity : Activity() {
                 CaptureState.STREAMING -> "停止"
             }
             actionButton.contentDescription = actionButton.text
+            genericStatusView.text = CaptureService.status
+            val active = state == CaptureState.CONNECTING || state == CaptureState.STREAMING
+            genericStopButton.isEnabled = active
             handler.postDelayed(this, 400)
         }
     }
@@ -98,6 +125,47 @@ class MainActivity : Activity() {
     }
 
     private fun buildUi() {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        pcPage = buildPcPage()
+        genericPage = buildGenericPage()
+
+        val tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        pcTabButton = Button(this).apply {
+            text = "PC连接"
+            textSize = 17f
+            minHeight = dp(52)
+            setOnClickListener { selectTab(true) }
+        }
+        genericTabButton = Button(this).apply {
+            text = "通用连接"
+            textSize = 17f
+            minHeight = dp(52)
+            setOnClickListener { selectTab(false) }
+        }
+        tabBar.addView(pcTabButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        tabBar.addView(genericTabButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(tabBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val content = FrameLayout(this)
+        content.addView(pcPage, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        content.addView(genericPage, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        selectTab(true)
+        setContentView(root)
+    }
+
+    /** 切换「PC连接 / 通用连接」标签；选中态供读屏播报 */
+    private fun selectTab(pc: Boolean) {
+        pcPage.visibility = if (pc) View.VISIBLE else View.GONE
+        genericPage.visibility = if (pc) View.GONE else View.VISIBLE
+        pcTabButton.isSelected = pc
+        genericTabButton.isSelected = !pc
+        (if (pc) genericPage else pcPage).clearFocus()
+    }
+
+    private fun buildPcPage(): ScrollView {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(28), dp(20), dp(24))
@@ -191,7 +259,60 @@ class MainActivity : Activity() {
             setPadding(0, dp(18), 0, 0)
         })
 
-        setContentView(root)
+        return ScrollView(this).apply { addView(root) }
+    }
+
+    private fun buildGenericPage(): ScrollView {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(28), dp(20), dp(24))
+        }
+
+        root.addView(TextView(this).apply {
+            text = "把手机声音推给电视、音箱等支持通用协议的设备。点协议按钮查找设备，找到后点设备名即连接；连接成功后手机自动静音，声音从设备出来。是否静音与保持常亮沿用 PC连接 页的勾选。"
+            textSize = 15f
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        dlnaButton = Button(this).apply {
+            text = "DLNA（电视 / 音箱）"
+            textSize = 18f
+            minHeight = dp(60)
+            setOnClickListener { onProtocolClicked(CaptureService.MODE_DLNA) }
+        }
+        root.addView(dlnaButton)
+
+        airplayButton = Button(this).apply {
+            text = "AirPlay（音箱 / 接收端）"
+            textSize = 18f
+            minHeight = dp(60)
+            setOnClickListener { onProtocolClicked(CaptureService.MODE_AIRPLAY) }
+        }
+        root.addView(airplayButton)
+
+        genericStatusView = TextView(this).apply {
+            text = CaptureService.status
+            textSize = 18f
+            setPadding(0, dp(16), 0, dp(8))
+        }
+        root.addView(genericStatusView)
+
+        genericStopButton = Button(this).apply {
+            text = "停止连接"
+            textSize = 18f
+            minHeight = dp(56)
+            isEnabled = false
+            setOnClickListener { stopOnly() }
+        }
+        root.addView(genericStopButton)
+
+        root.addView(TextView(this).apply {
+            text = "说明：DLNA 设备自身缓冲较大，延迟比 PC 连接高，适合听音乐。AirPlay 走社区公开的 RAOP 音频协议，支持 shairport-sync、旧款 AirPort Express 等 AirPlay 1 接收端；仅支持 AirPlay 2 的新款电视无法连接。所有模式的声音都来自投屏采集，按电源键手动锁屏仍会断开并恢复音量。"
+            textSize = 14f
+            setPadding(0, dp(18), 0, 0)
+        })
+
+        return ScrollView(this).apply { addView(root) }
     }
 
     private fun onActionClicked() {
@@ -252,6 +373,10 @@ class MainActivity : Activity() {
     }
 
     private fun startFlow() {
+        ensurePermissions { requestProjection() }
+    }
+
+    private fun ensurePermissions(then: () -> Unit) {
         val needed = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.RECORD_AUDIO)
@@ -262,11 +387,12 @@ class MainActivity : Activity() {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (needed.isNotEmpty()) {
+            afterPermission = then
             requestPermissions(needed.toTypedArray(), REQ_PERM)
             statusView.announceForAccessibility("请先允许录音和通知权限")
             return
         }
-        requestProjection()
+        then()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -277,12 +403,88 @@ class MainActivity : Activity() {
             val audioIndex = permissions.indexOf(Manifest.permission.RECORD_AUDIO)
             val audioGranted = audioIndex < 0 ||
                 grantResults.getOrNull(audioIndex) == PackageManager.PERMISSION_GRANTED
-            if (audioGranted) requestProjection()
-            else showTip("没有录音权限无法采集音频，请在系统设置里授权后重试。")
+            if (audioGranted) {
+                val then = afterPermission
+                afterPermission = null
+                then?.invoke()
+            } else {
+                afterPermission = null
+                showTip("没有录音权限无法采集音频，请在系统设置里授权后重试。")
+            }
+        }
+    }
+
+    /** 通用连接入口：一个协议一个按钮，点击即查找设备并发起连接 */
+    private fun onProtocolClicked(mode: String) {
+        val state = CaptureService.state
+        if (state != CaptureState.IDLE && state != CaptureState.STOPPED) {
+            showTip("当前正在连接或串流，请先停止再切换协议。")
+            return
+        }
+        ensurePermissions { scanGeneric(mode) }
+    }
+
+    private fun scanGeneric(mode: String) {
+        val label = if (mode == CaptureService.MODE_DLNA) "DLNA" else "AirPlay"
+        dlnaButton.isEnabled = false
+        airplayButton.isEnabled = false
+        genericStatusView.announceForAccessibility("正在局域网里查找 $label 设备，大约需要几秒")
+        Thread {
+            val targets: List<GenericTarget> = try {
+                if (mode == CaptureService.MODE_DLNA) {
+                    DlnaDiscovery.scan(this).map {
+                        GenericTarget(mode, it.name, it.host, it.port, it.controlPath)
+                    }
+                } else {
+                    RaopDiscovery.scan(this).map {
+                        GenericTarget(mode, it.name, it.host, it.port, "")
+                    }
+                }
+            } catch (e: Exception) {
+                Logger.e("Generic", "$label 查找失败", e)
+                emptyList()
+            }
+            handler.post {
+                dlnaButton.isEnabled = true
+                airplayButton.isEnabled = true
+                when {
+                    targets.isEmpty() -> {
+                        genericStatusView.announceForAccessibility("没有找到 $label 设备")
+                        showTip(
+                            "没有找到 $label 设备。请确认设备已开机、和手机在同一局域网，且支持 $label。" +
+                                    if (mode == CaptureService.MODE_AIRPLAY)
+                                        "仅支持 AirPlay 2 的新款设备无法使用本功能。" else ""
+                        )
+                    }
+                    targets.size == 1 -> connectGeneric(targets[0])
+                    else -> {
+                        val labels = targets.map { "${it.name}  ${it.host}" }
+                        AlertDialog.Builder(this)
+                            .setTitle("选择 $label 设备")
+                            .setItems(labels.toTypedArray()) { _, which -> connectGeneric(targets[which]) }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun connectGeneric(target: GenericTarget) {
+        pendingGeneric = target
+        try {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            @Suppress("DEPRECATION")
+            startActivityForResult(manager.createScreenCaptureIntent(), REQ_PROJECTION)
+        } catch (e: Exception) {
+            pendingGeneric = null
+            Logger.e("Activity", "打开授权弹窗失败", e)
+            showTip("无法打开授权弹窗：" + (e.message ?: ""))
         }
     }
 
     private fun requestProjection() {
+        pendingGeneric = null
         val ip = ipView.text.toString().trim()
         if (!IP_PATTERN.matches(ip)) {
             showTip("请输入正确的电脑 IP 地址，格式如 192.168.1.100")
@@ -310,8 +512,28 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_PROJECTION) return
         if (resultCode != RESULT_OK || data == null) {
+            pendingGeneric = null
             statusView.announceForAccessibility("未获得投屏授权，已取消")
             Logger.w("Activity", "用户取消了投屏授权")
+            return
+        }
+        val pending = pendingGeneric
+        if (pending != null) {
+            pendingGeneric = null
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            val intent = Intent(this, CaptureService::class.java).apply {
+                putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
+                putExtra(CaptureService.EXTRA_RESULT_DATA, data)
+                putExtra(CaptureService.EXTRA_MODE, pending.mode)
+                putExtra(CaptureService.EXTRA_HOST, pending.host)
+                putExtra(CaptureService.EXTRA_PORT, pending.port)
+                putExtra(CaptureService.EXTRA_TARGET_NAME, pending.name)
+                putExtra(CaptureService.EXTRA_DLNA_CONTROL, pending.control)
+                putExtra(CaptureService.EXTRA_MUTE, prefs.getBoolean(KEY_MUTE, true))
+                putExtra(CaptureService.EXTRA_KEEP_AWAKE, prefs.getBoolean(KEY_KEEP_AWAKE, true))
+            }
+            startForegroundService(intent)
+            statusView.announceForAccessibility("已开始，等待 ${pending.name} 应答")
             return
         }
         val ip = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_IP, "").orEmpty()

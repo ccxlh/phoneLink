@@ -17,7 +17,7 @@ class UdpSender(
     private val port: Int,
     private val onConnected: (pcClockMs: Long) -> Unit,
     private val onDisconnected: (String) -> Unit,
-) {
+) : AudioTransport {
     private val socket = DatagramSocket()
     private val sessionId = Random.nextInt(1, Int.MAX_VALUE)
     private val lock = Any()
@@ -40,12 +40,12 @@ class UdpSender(
     private val helloText = buildString {
         append(Protocol.SAMPLE_RATE).append(',')
         append(Protocol.CHANNELS).append(',')
-        append(Protocol.BITS).append(",1.0.0,")
+        append(Protocol.BITS).append(",1.1.0,")
         append(android.os.Build.MODEL).append(',')
         append(System.currentTimeMillis())
     }
 
-    fun start() {
+    override fun start() {
         try {
             address = InetAddress.getByName(host)
         } catch (e: Exception) {
@@ -162,7 +162,7 @@ class UdpSender(
     }
 
     /** 采集线程调用：只是入队，不做任何阻塞或发送 */
-    fun sendAudio(pcm: ByteArray, length: Int) {
+    override fun sendAudio(pcm: ByteArray, length: Int) {
         if (!connected || disposed) return
         val chunk = if (length == pcm.size) pcm.copyOf() else pcm.copyOfRange(0, length)
         while (!audioQueue.offerLast(chunk)) {
@@ -222,7 +222,7 @@ class UdpSender(
         }
     }
 
-    fun stop() {
+    override fun stop() {
         if (disposed) return
         disposed = true
         running = false
