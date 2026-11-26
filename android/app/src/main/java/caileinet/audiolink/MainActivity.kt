@@ -74,6 +74,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         Logger.init(applicationContext)
         VolumeGuard.restore(this, "应用启动自检")
+        // 读回上次保存的 IP 与端口：自动发现到的端口可能不是默认值，进程重启后不能丢
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        foundHost = prefs.getString(KEY_IP, "")?.ifBlank { null }
+        foundPort = prefs.getInt(KEY_PORT, Protocol.PORT)
         buildUi()
     }
 
@@ -268,7 +272,11 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_PERM) {
-            val audioGranted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            // 按权限名找录音结果：录音已授权时本次可能只申请了通知权限，
+            // 固定取 grantResults[0] 会把通知被拒误判成录音被拒
+            val audioIndex = permissions.indexOf(Manifest.permission.RECORD_AUDIO)
+            val audioGranted = audioIndex < 0 ||
+                grantResults.getOrNull(audioIndex) == PackageManager.PERMISSION_GRANTED
             if (audioGranted) requestProjection()
             else showTip("没有录音权限无法采集音频，请在系统设置里授权后重试。")
         }
