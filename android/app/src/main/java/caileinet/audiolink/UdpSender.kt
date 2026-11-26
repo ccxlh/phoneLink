@@ -40,7 +40,7 @@ class UdpSender(
     private val helloText = buildString {
         append(Protocol.SAMPLE_RATE).append(',')
         append(Protocol.CHANNELS).append(',')
-        append(Protocol.BITS).append(",1.1.0,")
+        append(Protocol.BITS).append(",1.0.0,")
         append(android.os.Build.MODEL).append(',')
         append(System.currentTimeMillis())
     }
