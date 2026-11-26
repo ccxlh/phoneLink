@@ -23,6 +23,9 @@ internal static class SynthSender
         var seconds = 20.0;
         var drift = 1.0;
         var host = "127.0.0.1";
+        var gapMs = 0.0;        // 每次注入的空档长度，0 表示不注入
+        var gapEvery = 20.0;    // 每隔多少秒注入一次
+        var gapStart = 15.0;    // 第一次注入从第几秒开始
 
         for (var i = 0; i < args.Length - 1; i++)
         {
@@ -32,6 +35,9 @@ internal static class SynthSender
                 case "--seconds": seconds = double.Parse(args[i + 1]); break;
                 case "--drift": drift = double.Parse(args[i + 1]); break;
                 case "--host": host = args[i + 1]; break;
+                case "--gap-ms": gapMs = double.Parse(args[i + 1]); break;
+                case "--gap-every": gapEvery = double.Parse(args[i + 1]); break;
+                case "--gap-start": gapStart = double.Parse(args[i + 1]); break;
             }
         }
 
@@ -44,13 +50,22 @@ internal static class SynthSender
         var hello = Build(1, 0, 0, $"48000,2,16,1.0.0,SYNTH,{nowMs}", session);
         udp.Send(hello, hello.Length, target);
 
-        Console.WriteLine($"已连接 {host}:{port} 会话 {session} 速率 {drift:F4} 时长 {seconds:F1}s");
+        Console.WriteLine($"已连接 {host}:{port} 会话 {session} 速率 {drift:F4} 时长 {seconds:F1}s" +
+                          (gapMs > 0 ? $" 空档 {gapMs:F0}ms/每 {gapEvery:F0}s" : ""));
 
         var sw = Stopwatch.StartNew();
         var seq = 0u;
         var sent = 0L;
+        var nextGapAt = gapStart;
         while (sw.Elapsed.TotalSeconds < seconds)
         {
+            // 模拟空口调度：暂停发送，恢复后按原计划把欠下的包一次连续补上
+            if (gapMs > 0 && sw.Elapsed.TotalSeconds >= nextGapAt && sw.Elapsed.TotalSeconds < nextGapAt + 0.5)
+            {
+                nextGapAt += gapEvery;
+                Thread.Sleep((int)gapMs);
+            }
+
             var targetTime = sent * 0.005 / drift;
             while (sw.Elapsed.TotalSeconds < targetTime) Thread.SpinWait(8);
             var packet = Build(0, seq, (long)(sw.Elapsed.TotalMilliseconds * 1000), null, session, pcm);

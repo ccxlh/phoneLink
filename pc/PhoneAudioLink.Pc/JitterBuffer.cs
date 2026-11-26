@@ -152,6 +152,10 @@ public sealed class SmoothPlayer : IWaveProvider
 
     private double _ratio = 1.0;
 
+    // 水位误差到速率的换算：每超出死区 1 ms 给 0.025% 的速率差，5 ms 内不动
+    public double RatioGainPerMs = 0.00025;
+    public double ErrorDeadbandMs = 5.0;
+
     private long _readCalls;
     private long _readBytes;
     private long _realOutBytes;
@@ -160,8 +164,16 @@ public sealed class SmoothPlayer : IWaveProvider
     public int TargetMs;
     public double MaxDeviation = 0.005;
     public double Kp = 0.0002;
-    public double Ki = 0.000015;
+    public double Ki = 0.000008;
     public double MaxRatioStep = 0.00002;
+
+    // 自适应目标水位：按最近包到达空档统计，突发时抬高、平稳后缓慢回落
+    public int MinTargetMs = 75;
+    public int MaxTargetMs = 240;
+    private readonly int[] _gapShort = new int[5];   // 10 秒
+    private readonly int[] _gapLong = new int[30];   // 60 秒
+    private int _gapShortCount, _gapLongCount, _gapShortIdx, _gapLongIdx;
+    public int LastGapMs { get; private set; }
 
     private const int SlopeWindowFrames = 144000; // 3 秒
     private const double SlopeSmoothing = 0.05;
@@ -186,6 +198,64 @@ public sealed class SmoothPlayer : IWaveProvider
     }
 
     public WaveFormat WaveFormat { get; }
+
+    /// <summary>每 2 秒喂一次该窗口内的最大包到达间隔（ms），用于自适应目标水位</summary>
+    public void ReportGapBlock(int maxGapMs)
+    {
+        // 切歌、暂停这类几百毫秒的长空档不属于网络抖动，不参与水位估算
+        if (maxGapMs > 300) return;
+        LastGapMs = maxGapMs;
+        _gapShort[_gapShortIdx] = maxGapMs;
+        _gapShortIdx = (_gapShortIdx + 1) % _gapShort.Length;
+        if (_gapShortCount < _gapShort.Length) _gapShortCount++;
+        _gapLong[_gapLongIdx] = maxGapMs;
+        _gapLongIdx = (_gapLongIdx + 1) % _gapLong.Length;
+        if (_gapLongCount < _gapLong.Length) _gapLongCount++;
+
+        var need = ClampTarget(Peak(_gapShort, _gapShortCount));
+        if (need > TargetMs)
+        {
+            // 突发事件：立即抬高，宁可多等一点也不要断音
+            TargetMs = need;
+        }
+        else if (_gapShortCount >= _gapShort.Length)
+        {
+            // 平稳后缓慢回落，每 2 秒最多 5 ms；一分钟内取第三大的空档做下限，偶发一次极值不至于把延迟长期顶高
+            var floor = ClampTarget(PeakN(_gapLong, _gapLongCount, 3));
+            TargetMs = Math.Min(TargetMs, Math.Max(floor, TargetMs - 5));
+        }
+    }
+
+    /// <summary>由空档峰值推算需要的缓冲水位：留 20% 余量加 30 ms 底座</summary>
+    private int ClampTarget(int peakGapMs) => (int)Math.Clamp(peakGapMs * 1.2 + 30, MinTargetMs, MaxTargetMs);
+
+    private static int Peak(int[] samples, int count)
+    {
+        var peak = 0;
+        for (var i = 0; i < count; i++)
+            if (samples[i] > peak) peak = samples[i];
+        return peak;
+    }
+
+    /// <summary>取第 n 大的样本，用于忽略偶发极值</summary>
+    private static int PeakN(int[] samples, int count, int n)
+    {
+        var top = new int[n];
+        for (var i = 0; i < count; i++)
+        {
+            var v = samples[i];
+            for (var k = 0; k < n; k++)
+            {
+                if (v > top[k])
+                {
+                    for (var j = n - 1; j > k; j--) top[j] = top[j - 1];
+                    top[k] = v;
+                    break;
+                }
+            }
+        }
+        return top[n - 1];
+    }
 
     public SmoothPlayer(JitterBuffer buffer, int sampleRate, int channels, int targetMs)
     {
@@ -219,6 +289,12 @@ public sealed class SmoothPlayer : IWaveProvider
         _lastOutputFrames = 0;
         _hasLevel = false;
         _ratio = 1.0;
+        _gapShortCount = 0;
+        _gapLongCount = 0;
+        _gapShortIdx = 0;
+        _gapLongIdx = 0;
+        LastGapMs = 0;
+        TargetMs = MinTargetMs + 15;
         for (var i = 0; i < _ring.Length; i++) _ring[i] = 0f;
     }
 
@@ -279,8 +355,12 @@ public sealed class SmoothPlayer : IWaveProvider
             }
         }
 
-        var err = Math.Clamp((levelMs - TargetMs) / Math.Max(1.0, TargetMs), -1.0, 1.0);
-        var targetRatio = Math.Clamp(_slopeEma + err * Kp, 1 - MaxDeviation, 1 + MaxDeviation);
+        // 误差以毫秒计，留死区避免在目标附近来回摆动；实际追赶速度仍由 MaxRatioStep 限幅
+        var errMs = levelMs - TargetMs;
+        var adj = 0.0;
+        if (errMs > ErrorDeadbandMs) adj = Math.Min((errMs - ErrorDeadbandMs) * RatioGainPerMs, MaxDeviation);
+        else if (errMs < -ErrorDeadbandMs) adj = Math.Max((errMs + ErrorDeadbandMs) * RatioGainPerMs, -MaxDeviation);
+        var targetRatio = Math.Clamp(_slopeEma + adj, 1 - MaxDeviation, 1 + MaxDeviation);
         var step = Math.Clamp(targetRatio - _ratio, -MaxRatioStep, MaxRatioStep);
         _ratio += step;
 

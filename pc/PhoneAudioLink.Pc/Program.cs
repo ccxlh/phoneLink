@@ -58,7 +58,7 @@ internal static class Program
         Log.I("Start", "等待手机连接……");
 
         var buffer = new JitterBuffer(SampleRate, Channels, BitsPerSample, 600);
-        _player = new SmoothPlayer(buffer, SampleRate, Channels, 120);
+        _player = new SmoothPlayer(buffer, SampleRate, Channels, 90);
         CreateOutput();
 
         using var udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
@@ -98,8 +98,9 @@ internal static class Program
                     var pumpedBytes = 0L;
                     _player?.TakeDiag(out calls, out readBytes, out realBytes, out pumpedBytes);
                     var realPct = readBytes > 0 ? realBytes * 100.0 / readBytes : 100.0;
+                    _player?.ReportGapBlock((int)_recvMaxGapMs);
                     Log.I("State",
-                        $"缓冲 {buffer.BufferedMs}ms 合计水位 {level:F0}ms 包 {_audioPackets} 丢 {_lostPackets} " +
+                        $"缓冲 {buffer.BufferedMs}ms 合计水位 {level:F0}ms 目标 {_player?.TargetMs ?? 0}ms 包 {_audioPackets} 丢 {_lostPackets} " +
                         $"变速 {(_player?.Ratio ?? 1.0):F4} 估计 {(_player?.DriftEstimate ?? 1.0):F4} 欠载块 {_player?.UnderrunBlocks ?? 0} 溢出 {buffer.OverrunDrops} " +
                         $"读 {calls}次/2s 每块 {readBytes / Math.Max(1, calls)}B 实用 {realPct:F1}% 补入 {pumpedBytes / 1024.0:F1}KB " +
                         $"间隔>40ms {_recvGapOver40}次 最大间隔 {_recvMaxGapMs}ms " +
