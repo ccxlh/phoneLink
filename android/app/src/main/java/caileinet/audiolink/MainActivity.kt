@@ -56,6 +56,8 @@ class MainActivity : Activity() {
     private lateinit var genericPage: View
     private lateinit var pcTabButton: Button
     private lateinit var genericTabButton: Button
+    private lateinit var announcer: TextView
+    private var announceToggle = false
     private var foundHost: String? = null
     private var foundPort = Protocol.PORT
     private val handler = Handler(Looper.getMainLooper())
@@ -153,7 +155,24 @@ class MainActivity : Activity() {
         root.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         selectTab(true)
+
+        // 无障碍播报：Android 16 起 announceForAccessibility 已弃用，
+        // 改用 assertive 实时区域（live region），文本变化即由读屏播报，12-17 通用。
+        announcer = TextView(this).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            textSize = 1f
+        }
+        root.addView(announcer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1))
+
         setContentView(root)
+    }
+
+    /** 通过实时区域播报一条消息；交替附加零宽字符保证重复内容也能再次播报 */
+    private fun announce(message: CharSequence) {
+        val msg = message.toString()
+        announceToggle = !announceToggle
+        announcer.text = if (announceToggle) msg else msg + "\u200B"
     }
 
     /** 切换「PC连接 / 通用连接」标签；选中态供读屏播报 */
@@ -329,7 +348,7 @@ class MainActivity : Activity() {
             return
         }
         findButton.isEnabled = false
-        statusView.announceForAccessibility("正在局域网里查找电脑，大约需要几秒")
+        announce("正在局域网里查找电脑，大约需要几秒")
         Thread {
             val list = try {
                 Discovery.scan()
@@ -342,7 +361,7 @@ class MainActivity : Activity() {
                 findButton.requestFocus()
                 when {
                     list.isEmpty() -> {
-                        statusView.announceForAccessibility("没有找到电脑")
+                        announce("没有找到电脑")
                         showTip(
                             "没有找到电脑。请确认电脑端程序已启动、手机和电脑在同一局域网、电脑防火墙允许 UDP 47820 端口。也可以手动输入 IP。"
                         )
@@ -369,7 +388,7 @@ class MainActivity : Activity() {
             .putString(KEY_IP, pc.host)
             .putInt(KEY_PORT, pc.port)
             .apply()
-        statusView.announceForAccessibility("找到电脑 ${pc.name}，地址 ${pc.host}，端口 ${pc.port}，已填入输入框")
+        announce("找到电脑 ${pc.name}，地址 ${pc.host}，端口 ${pc.port}，已填入输入框")
     }
 
     private fun startFlow() {
@@ -389,7 +408,7 @@ class MainActivity : Activity() {
         if (needed.isNotEmpty()) {
             afterPermission = then
             requestPermissions(needed.toTypedArray(), REQ_PERM)
-            statusView.announceForAccessibility("请先允许录音和通知权限")
+            announce("请先允许录音和通知权限")
             return
         }
         then()
@@ -428,7 +447,7 @@ class MainActivity : Activity() {
         val label = if (mode == CaptureService.MODE_DLNA) "DLNA" else "AirPlay"
         dlnaButton.isEnabled = false
         airplayButton.isEnabled = false
-        genericStatusView.announceForAccessibility("正在局域网里查找 $label 设备，大约需要几秒")
+        announce("正在局域网里查找 $label 设备，大约需要几秒")
         Thread {
             val targets: List<GenericTarget> = try {
                 if (mode == CaptureService.MODE_DLNA) {
@@ -449,7 +468,7 @@ class MainActivity : Activity() {
                 airplayButton.isEnabled = true
                 when {
                     targets.isEmpty() -> {
-                        genericStatusView.announceForAccessibility("没有找到 $label 设备")
+                        announce("没有找到 $label 设备")
                         showTip(
                             "没有找到 $label 设备。请确认设备已开机、和手机在同一局域网，且支持 $label。" +
                                     if (mode == CaptureService.MODE_AIRPLAY)
@@ -513,7 +532,7 @@ class MainActivity : Activity() {
         if (requestCode != REQ_PROJECTION) return
         if (resultCode != RESULT_OK || data == null) {
             pendingGeneric = null
-            statusView.announceForAccessibility("未获得投屏授权，已取消")
+            announce("未获得投屏授权，已取消")
             Logger.w("Activity", "用户取消了投屏授权")
             return
         }
@@ -533,7 +552,7 @@ class MainActivity : Activity() {
                 putExtra(CaptureService.EXTRA_KEEP_AWAKE, prefs.getBoolean(KEY_KEEP_AWAKE, true))
             }
             startForegroundService(intent)
-            statusView.announceForAccessibility("已开始，等待 ${pending.name} 应答")
+            announce("已开始，等待 ${pending.name} 应答")
             return
         }
         val ip = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_IP, "").orEmpty()
@@ -547,18 +566,18 @@ class MainActivity : Activity() {
             putExtra(CaptureService.EXTRA_KEEP_AWAKE, wakeCheck.isChecked)
         }
         startForegroundService(intent)
-        statusView.announceForAccessibility("已开始，等待电脑应答")
+        announce("已开始，等待电脑应答")
     }
 
     private fun stopOnly() {
         startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
-        statusView.announceForAccessibility("正在停止。日志不会清空，需要时点获取日志")
+        announce("正在停止。日志不会清空，需要时点获取日志")
     }
 
     private fun copyLogsAndClear() {
         val (files, chars, text) = Logger.readAllSessions(this)
         if (files == 0 || chars == 0) {
-            statusView.announceForAccessibility("暂无可复制的日志")
+            announce("暂无可复制的日志")
             showTip("应用私有目录里还没有日志。连接过一次之后才会有。")
             return
         }
@@ -571,7 +590,7 @@ class MainActivity : Activity() {
             return
         }
         val cleared = Logger.deleteAllSessions(this)
-        statusView.announceForAccessibility("已复制 $files 个日志文件、$chars 个字符到剪贴板，随后清空 $cleared 个文件")
+        announce("已复制 $files 个日志文件、$chars 个字符到剪贴板，随后清空 $cleared 个文件")
     }
 
     private fun isIgnoringBattery(): Boolean = try {
@@ -580,12 +599,24 @@ class MainActivity : Activity() {
         false
     }
 
+    private fun canDrawOverlays(): Boolean = try {
+        Settings.canDrawOverlays(this)
+    } catch (e: Exception) {
+        false
+    }
+
     private fun updateSetupStatus() {
-        setupView.text = if (isIgnoringBattery()) {
+        val battery = if (isIgnoringBattery()) {
             "后台限制：已加入电池优化白名单。若仍被系统杀掉，还需在系统设置里允许自启动与后台运行。"
         } else {
             "后台限制：尚未加入电池优化白名单，息屏后系统可能断开连接，建议点下方按钮设置。"
         }
+        val overlay = if (canDrawOverlays()) {
+            "防止锁屏：悬浮窗权限已允许，串流时可保持屏幕常亮。"
+        } else {
+            "防止锁屏：尚未允许悬浮窗权限，开启防止锁屏开关也不会生效，建议点下方按钮设置。"
+        }
+        setupView.text = battery + "\n" + overlay
     }
 
     private fun checkBackgroundSettings() {
@@ -608,15 +639,33 @@ class MainActivity : Activity() {
                 }
                 .setNegativeButton("稍后", null)
                 .show()
+        } else if (!canDrawOverlays()) {
+            AlertDialog.Builder(this)
+                .setTitle("防止锁屏设置")
+                .setMessage("防止锁屏需要一个不可见的悬浮窗保持屏幕常亮。点去设置后，允许本应用显示在其他应用上层。")
+                .setPositiveButton("去设置") { _, _ -> openOverlaySettings() }
+                .setNegativeButton("稍后", null)
+                .show()
         } else {
             AlertDialog.Builder(this)
                 .setTitle("后台保活设置")
-                .setMessage("电池优化白名单已允许。若息屏后仍被断开，还需要在系统设置里把本应用设为允许自启动、后台运行不限制。")
+                .setMessage("电池优化白名单与悬浮窗权限都已允许。若息屏后仍被断开，还需要在系统设置里把本应用设为允许自启动、后台运行不限制。")
                 .setPositiveButton("打开应用详情") { _, _ -> openAppDetails() }
                 .setNegativeButton("取消", null)
                 .show()
         }
-        statusView.announceForAccessibility(setupView.text)
+        announce(setupView.text)
+    }
+
+    private fun openOverlaySettings() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+        } catch (e: Exception) {
+            Logger.w("Activity", "打开悬浮窗设置失败：" + e.message)
+            openAppDetails()
+        }
     }
 
     private fun openAppDetails() {
@@ -631,7 +680,7 @@ class MainActivity : Activity() {
     }
 
     private fun showTip(message: String) {
-        statusView.announceForAccessibility(message)
+        announce(message)
         AlertDialog.Builder(this)
             .setTitle("提示")
             .setMessage(message)

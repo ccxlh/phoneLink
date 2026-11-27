@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
+import android.graphics.PixelFormat
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -23,6 +24,9 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 
 enum class CaptureState { IDLE, CONNECTING, STREAMING, STOPPED }
 
@@ -68,7 +72,7 @@ class CaptureService : Service() {
     private var dlnaControl = ""
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var screenLock: PowerManager.WakeLock? = null
+    private var keepAwakeView: View? = null
     private var keepAwakeRequested = false
     private var volumeObserver: ContentObserver? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -417,7 +421,7 @@ class CaptureService : Service() {
                 acquire(8L * 60 * 60 * 1000)
             }
             val wm = applicationContext.getSystemService(WifiManager::class.java)
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "dbao:wifi").apply {
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "dbao:wifi").apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -427,18 +431,34 @@ class CaptureService : Service() {
         }
     }
 
-    /** 只在握手成功后调用：连接中不拦锁屏，断线或停止时由 releaseLocks 释放 */
+    /**
+     * 只在握手成功后调用：连接中不拦锁屏，断线或停止时由 releaseLocks 释放。
+     * Android 12+ 后台屏幕唤醒锁（SCREEN_DIM/BRIGHT_WAKE_LOCK）已弃用且常被系统忽略，
+     * 改用 1×1 透明悬浮窗 + FLAG_KEEP_SCREEN_ON：非弃用、后台真正有效，不遮挡画面、不拦截触摸。
+     * 需要“显示在其他应用上层”权限；未授予时记录提示，不强行弹窗。
+     */
     private fun acquireScreenLock() {
-        if (screenLock?.isHeld == true) return
+        if (keepAwakeView != null) return
+        if (!Settings.canDrawOverlays(this)) {
+            Logger.w("Service", "未授予悬浮窗权限，无法防止自动锁屏；请在设置里允许本应用显示在其他应用上层")
+            return
+        }
         try {
-            @Suppress("DEPRECATION")
-            screenLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "dbao:screen")
-                .apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            Logger.i("Service", "连接已建立，开启屏幕常亮，串流期间不会自动锁屏")
+            val wm = getSystemService(WindowManager::class.java)
+            val view = View(this)
+            val params = WindowManager.LayoutParams(
+                1, 1,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+            wm.addView(view, params)
+            keepAwakeView = view
+            Logger.i("Service", "连接已建立，开启屏幕常亮（悬浮窗 KEEP_SCREEN_ON），串流期间不会自动锁屏")
         } catch (e: Exception) {
             Logger.e("Service", "开启屏幕常亮失败", e)
         }
@@ -446,10 +466,10 @@ class CaptureService : Service() {
 
     private fun releaseLocks() {
         try {
-            if (screenLock?.isHeld == true) screenLock?.release()
+            keepAwakeView?.let { getSystemService(WindowManager::class.java).removeView(it) }
         } catch (_: Exception) {
         }
-        screenLock = null
+        keepAwakeView = null
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
@@ -486,11 +506,7 @@ class CaptureService : Service() {
 
     private fun startForegroundCompat(text: String) {
         val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        } else {
-            startForeground(NOTIF_ID, notification)
-        }
+        startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
     private fun updateNotification(text: String) {
@@ -502,8 +518,7 @@ class CaptureService : Service() {
 
     private fun stopForegroundCompat() {
         try {
-            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
-            else @Suppress("DEPRECATION") stopForeground(true)
+            stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
         }
     }

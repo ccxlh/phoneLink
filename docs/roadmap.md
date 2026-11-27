@@ -39,6 +39,7 @@
 - 可选 float32 内部处理：暂不做，当前 16 bit 定点与源一致，无额外损失。
 - 弱网降级：Opus 128/256 kbps 可选、丢包隐藏与 FEC：暂不做，局域网实测丢包 0，等实际出现弱网需求再评估。
 - 异常修复（已交付）：输出启动失败（设备被独占、默认设备缺失）后每秒重试，不再永远无声；新会话握手时清零包到达间隔统计，避免上一会话的旧空档抬高本会话自适应水位；抖动缓冲溢出保护改为循环丢弃直到确实腾出空间，单包超过整个缓冲容量直接丢弃，杜绝大负载包写穿环形缓冲。
+- 接口现代化（已交付，目标 Android 12-17 / Win10 22H2+ 与 Win11）：防锁屏由弃用的屏幕唤醒锁改为透明悬浮窗 + FLAG_KEEP_SCREEN_ON；Wi-Fi 锁由弃用的 WIFI_MODE_FULL_HIGH_PERF 改为 WIFI_MODE_FULL_LOW_LATENCY；AirPlay 设备发现在 Android 14+ 改用 registerServiceInfoCallback 与 hostAddresses（14 以下沿用旧解析）；无障碍播报由弃用的 announceForAccessibility 改为 assertive 实时区域；清理 minSdk 29 以下的死分支。PC 端 .NET 10 + NAudio 无过时 API。仍保留 startActivityForResult（框架 Activity 无原位替代，12-17 功能正常）。
 
 ## M3 PC 端形态
 
