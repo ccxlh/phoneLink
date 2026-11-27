@@ -3,6 +3,7 @@ package caileinet.audiolink
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -273,7 +274,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。点停止只停止连接，不会自动清空日志；需要日志时点分享日志，单个文件直接唤起系统分享，多个文件先合并成一个再分享，成功唤起分享面板后清空本地日志。"
+            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。点停止只停止连接，不会自动清空日志；需要日志时点分享日志，会合并成一个文件唤起系统分享，本地日志保留不删除。"
             textSize = 14f
             setPadding(0, dp(18), 0, 0)
         })
@@ -575,7 +576,7 @@ class MainActivity : Activity() {
     }
 
     private fun shareLogsAndClear() {
-        // 先清理上次分享遗留的导出文件（其分享目标早已读取完毕），避免累积。
+        // 先清理超过保护期的历史导出文件；保护期内的可能仍被上次的分享目标读取，不能删。
         Logger.cleanupOldExports(this)
         val export = Logger.prepareShareFile(this)
         if (export == null) {
@@ -589,18 +590,25 @@ class MainActivity : Activity() {
             type = "text/plain"
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, "PhoneAudioLink 日志")
+            // 聊天类应用收 text/plain 时只读 EXTRA_TEXT，不读文件流；
+            // 内容不大时把全文一并带上，文件类应用仍走 EXTRA_STREAM。
+            // 超过 10 万字符不带，避免超出 Binder 事务上限导致分享整体失败。
+            val text = try { export.readText() } catch (_: Exception) { "" }
+            if (text.isNotEmpty() && text.length <= 100_000) {
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            clipData = ClipData.newRawUri("PhoneAudioLink 日志", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
             startActivity(Intent.createChooser(intent, "分享日志"))
         } catch (e: Exception) {
             Logger.e("Activity", "唤起系统分享失败", e)
-            showTip("唤起系统分享失败，日志导出文件保留在 files/logs。")
+            showTip("唤起系统分享失败，日志保留在 files/logs。")
             return
         }
-        // 导出文件不在这里删除：目标应用异步读取，立即删会读不到。
-        // 原始会话日志已在 prepareShareFile 里清空；导出文件留待下次分享或重启时清理。
-        announce("已唤起系统分享。原始日志已清空，导出文件会在下次分享或重启程序时自动删除")
+        // 原始日志与导出副本都保留：系统分享无法确认目标是否读到，提前删除会丢日志。
+        announce("已唤起系统分享，本地日志保留。导出副本超过 5 分钟后自动清理")
     }
 
     private fun isIgnoringBattery(): Boolean = try {

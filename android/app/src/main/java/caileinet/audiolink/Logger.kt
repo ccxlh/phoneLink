@@ -153,10 +153,9 @@ object Logger {
     /**
      * 准备用于系统分享的导出文件（始终生成独立副本，绝不直接分享正在写的会话文件）：
      * - 没有非空日志返回 null；
-     * - 不论一个还是多个会话文件，都把内容写入 files/logs/log-export-*.txt（多个时带文件名分隔）；
-     * - 随后清空原始会话日志（内容已保存在导出文件里），返回导出文件。
-     * 导出文件不在分享后立即删除：分享目标应用是异步读取的，立即删会读不到。
-     * 改为下次分享或重启程序时由 cleanupOldExports 统一清理。
+     * - 不论一个还是多个会话文件，都把内容写入 files/logs/log-export-*.txt（多个时带文件名分隔）。
+     * 原始会话日志一律保留：系统分享无法确认目标是否真正读到，提前清空会造成日志丢失。
+     * 导出文件由 cleanupOldExports 在超过保护期后清理。
      */
     fun prepareShareFile(ctx: Context): File? {
         synchronized(lock) {
@@ -180,7 +179,6 @@ object Logger {
             )
             return try {
                 export.writeText(sb.toString())
-                deleteAllSessions(ctx)
                 export
             } catch (e: Exception) {
                 Log.w(TAG, "导出日志失败", e)
@@ -189,13 +187,18 @@ object Logger {
         }
     }
 
-    /** 清理历史分享遗留的导出文件（log-export-*.txt）。在下次分享前与程序启动时调用，此时分享目标早已读取完毕。 */
-    fun cleanupOldExports(ctx: Context) {
+    /**
+     * 清理历史分享遗留的导出文件（log-export-*.txt）。
+     * 只清理最后修改时间超过保护期的文件：目标应用异步读取，
+     * 分享后立刻重启或再次分享时，上一份导出可能仍在被读取，不能删。
+     */
+    fun cleanupOldExports(ctx: Context, minAgeMs: Long = 5L * 60 * 1000) {
         synchronized(lock) {
+            val now = System.currentTimeMillis()
             logDir(ctx).listFiles { f -> f.isFile && f.name.startsWith("log-export-") }
                 ?.forEach {
                     try {
-                        it.delete()
+                        if (now - it.lastModified() >= minAgeMs) it.delete()
                     } catch (_: Exception) {
                     }
                 }
