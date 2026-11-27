@@ -17,7 +17,7 @@ android {
         applicationId "caileinet.audiolink"
         minSdk 29
         targetSdk 34
-        versionCode 4
+        versionCode 5
         versionName "1.0.0"
     }
 
@@ -53,4 +53,11 @@ tasks.register('copyApkToDist', Copy) {
     from layout.buildDirectory.dir("outputs/apk")
     include "**/*.apk"
     into rootProject.file("../dist")
+}
+
+dependencies {
+    // AirPlay 2：X25519 / Ed25519 底层实现（SRP 用 BigInteger 自实现，ChaCha 用系统原生）
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+    // AirPlay 2：RTSP SETUP 的二进制 plist 编解码
+    implementation 'com.googlecode.plist:dd-plist:1.28'
 }

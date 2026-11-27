@@ -42,6 +42,7 @@ class CaptureService : Service() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_TARGET_NAME = "targetName"
         const val EXTRA_DLNA_CONTROL = "dlnaControl"
+        const val EXTRA_AP2 = "ap2"
 
         const val MODE_PC = "pc"
         const val MODE_DLNA = "dlna"
@@ -70,6 +71,7 @@ class CaptureService : Service() {
     private var mode = MODE_PC
     private var targetName = ""
     private var dlnaControl = ""
+    private var ap2 = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var keepAwakeView: View? = null
@@ -126,6 +128,7 @@ class CaptureService : Service() {
         mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_PC
         targetName = intent.getStringExtra(EXTRA_TARGET_NAME) ?: ""
         dlnaControl = intent.getStringExtra(EXTRA_DLNA_CONTROL) ?: ""
+        ap2 = intent.getBooleanExtra(EXTRA_AP2, false)
         val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
@@ -238,7 +241,11 @@ class CaptureService : Service() {
             }
             val transport: AudioTransport = when (mode) {
                 MODE_DLNA -> DlnaSender(host, port, dlnaControl, displayName, onConnectedCb) { reason -> stopAll(reason) }
-                MODE_AIRPLAY -> RaopSender(host, port, onConnectedCb) { reason -> stopAll(reason) }
+                MODE_AIRPLAY -> if (ap2) {
+                    AirPlay2Sender(host, port, onConnectedCb) { reason -> stopAll(reason) }
+                } else {
+                    RaopSender(host, port, onConnectedCb) { reason -> stopAll(reason) }
+                }
                 else -> UdpSender(host, port, onConnectedCb) { reason -> stopAll(reason) }
             }
             sender = transport

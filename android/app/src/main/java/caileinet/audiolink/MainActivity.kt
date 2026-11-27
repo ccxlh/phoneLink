@@ -68,6 +68,7 @@ class MainActivity : Activity() {
         val host: String,
         val port: Int,
         val control: String,
+        val ap2: Boolean = false,
     )
 
     private var pendingGeneric: GenericTarget? = null
@@ -457,7 +458,7 @@ class MainActivity : Activity() {
                     }
                 } else {
                     RaopDiscovery.scan(this).map {
-                        GenericTarget(mode, it.name, it.host, it.port, "")
+                        GenericTarget(mode, it.name, it.host, it.port, "", it.ap2)
                     }
                 }
             } catch (e: Exception) {
@@ -473,12 +474,14 @@ class MainActivity : Activity() {
                         showTip(
                             "没有找到 $label 设备。请确认设备已开机、和手机在同一局域网，且支持 $label。" +
                                     if (mode == CaptureService.MODE_AIRPLAY)
-                                        "仅支持 AirPlay 2 的新款设备无法使用本功能。" else ""
+                                        "支持 AirPlay 1 与 AirPlay 2；强制苹果认证或要求配对码的设备可能连不上。" else ""
                         )
                     }
                     targets.size == 1 -> connectGeneric(targets[0])
                     else -> {
-                        val labels = targets.map { "${it.name}  ${it.host}" }
+                        val labels = targets.map {
+                            "${it.name}  ${it.host}" + if (it.ap2) "（AirPlay 2）" else ""
+                        }
                         AlertDialog.Builder(this)
                             .setTitle("选择 $label 设备")
                             .setItems(labels.toTypedArray()) { _, which -> connectGeneric(targets[which]) }
@@ -549,6 +552,7 @@ class MainActivity : Activity() {
                 putExtra(CaptureService.EXTRA_PORT, pending.port)
                 putExtra(CaptureService.EXTRA_TARGET_NAME, pending.name)
                 putExtra(CaptureService.EXTRA_DLNA_CONTROL, pending.control)
+                putExtra(CaptureService.EXTRA_AP2, pending.ap2)
                 putExtra(CaptureService.EXTRA_MUTE, prefs.getBoolean(KEY_MUTE, true))
                 putExtra(CaptureService.EXTRA_KEEP_AWAKE, prefs.getBoolean(KEY_KEEP_AWAKE, true))
             }

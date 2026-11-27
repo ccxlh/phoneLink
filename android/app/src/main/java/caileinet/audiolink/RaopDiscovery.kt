@@ -17,7 +17,24 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object RaopDiscovery {
 
-    data class Device(val name: String, val host: String, val port: Int)
+    data class Device(val name: String, val host: String, val port: Int, val ap2: Boolean = false)
+
+    /**
+     * 从 TXT 的 ft（features，64 位，格式「高32位,低32位」十六进制）判断 AirPlay 2：
+     * 位 38/43/46/48 任一置位即支持 HomeKit/CoreUtils 配对加密（与 owntone 判定一致）。
+     */
+    private fun isAp2(attrs: Map<String, ByteArray>): Boolean {
+        val ft = attrs["ft"]?.toString(Charsets.US_ASCII) ?: return false
+        return try {
+            fun hex(s: String): Long = s.trim().removePrefix("0x").removePrefix("0X").toLong(16)
+            val parts = ft.split(",")
+            val features = if (parts.size >= 2) (hex(parts[0]) shl 32) or hex(parts[1]) else hex(parts[0])
+            val mask = (1L shl 38) or (1L shl 43) or (1L shl 46) or (1L shl 48)
+            (features and mask) != 0L
+        } catch (e: Exception) {
+            false
+        }
+    }
 
     fun scan(ctx: Context, timeoutMs: Long = 3500): List<Device> {
         val nsd = ctx.applicationContext.getSystemService(NsdManager::class.java)
@@ -26,8 +43,9 @@ object RaopDiscovery {
         fun addDevice(info: NsdServiceInfo, host: String?) {
             if (host == null) return
             val name = info.serviceName.substringAfter('@', info.serviceName)
-            devices.add(Device(name, host, info.port))
-            Logger.i("Raop", "发现设备 $name $host:${info.port}")
+            val ap2 = isAp2(info.attributes)
+            devices.add(Device(name, host, info.port, ap2))
+            Logger.i("Raop", "发现设备 $name $host:${info.port} AirPlay2=$ap2")
         }
 
         val discoveryListener: NsdManager.DiscoveryListener
