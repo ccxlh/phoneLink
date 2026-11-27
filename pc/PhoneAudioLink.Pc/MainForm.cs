@@ -24,6 +24,7 @@ public sealed class MainForm : Form
     private readonly Label _lblOutput = new() { AutoSize = true, Text = "输出状态：—" };
     private readonly Label _lblDevice = new() { AutoSize = true, Text = "输出设备：—" };
     private readonly NumericUpDown _numPort = new() { Minimum = 1024, Maximum = 65535, Width = 100 };
+    private readonly Button _btnDisconnect = new() { Text = "断开连接(&D)", Size = new Size(140, 32), Enabled = false };
 
     public MainForm(AudioEngine engine)
     {
@@ -59,8 +60,8 @@ public sealed class MainForm : Form
         _lblDevice.AccessibleName = "输出设备";
         grpSettings.Controls.AddRange(new Control[] { lblPort, _numPort, btnApply, _lblDevice });
 
-        var btnDisconnect = new Button { Text = "断开连接(&D)", Location = new Point(12, 272), Size = new Size(140, 32) };
-        btnDisconnect.Click += (_, _) => _engine.Disconnect();
+        _btnDisconnect.Location = new Point(12, 272);
+        _btnDisconnect.Click += (_, _) => _engine.Disconnect();
         var btnOpenLog = new Button { Text = "打开日志文件夹(&L)", Location = new Point(160, 272), Size = new Size(170, 32) };
         btnOpenLog.Click += (_, _) => OpenLogFolder();
         var btnExit = new Button { Text = "退出(&X)", Location = new Point(338, 272), Size = new Size(150, 32) };
@@ -68,12 +69,12 @@ public sealed class MainForm : Form
 
         var lblHint = new Label
         {
-            Text = "关闭按钮会最小化到托盘；托盘菜单可显示窗口或退出。",
+            Text = "关闭按钮或 ESC 隐藏到托盘；托盘菜单可显示窗口或退出。",
             AutoSize = true,
             Location = new Point(12, 318)
         };
 
-        Controls.AddRange(new Control[] { grpStatus, grpSettings, btnDisconnect, btnOpenLog, btnExit, lblHint });
+        Controls.AddRange(new Control[] { grpStatus, grpSettings, _btnDisconnect, btnOpenLog, btnExit, lblHint });
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("显示主窗口(&S)", null, (_, _) => ShowWindow());
@@ -132,7 +133,19 @@ public sealed class MainForm : Form
         _lblErr.Text = $"欠载块 / 溢出：{s.UnderrunBlocks} / {s.OverrunDrops}";
         _lblOutput.Text = "输出状态：" + s.PlaybackState;
         _lblDevice.Text = "输出设备：" + (string.IsNullOrEmpty(s.Device) ? "—" : s.Device);
+        _btnDisconnect.Enabled = s.Streaming;
         _tray.Text = s.Streaming ? "PhoneAudioLink：串流中" : "PhoneAudioLink：未连接";
+    }
+
+    /// <summary>按 ESC 隐藏到托盘（与关闭按钮一致）。</summary>
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape)
+        {
+            Hide();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     private void ShowWindow()
