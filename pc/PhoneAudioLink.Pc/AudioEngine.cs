@@ -135,9 +135,23 @@ public sealed class AudioEngine
     public void Disconnect()
     {
         if (!_streaming) return;
+        var remote = _remote;
+        var sid = _sessionId;
         _streaming = false;
         if (_buffer != null) ResetPipeline(_buffer);
-        Log.I("Rx", "已在 PC 端手动断开");
+        // 主动通知手机结束，让手机立即停止采集并恢复媒体音量（不必等 3 秒超时）
+        if (remote != null && _udp != null)
+        {
+            try
+            {
+                var bye = Protocol.Build(PacketType.Bye, 0, NowUs(), sid);
+                _ = _udp.SendAsync(bye, bye.Length, remote);
+            }
+            catch
+            {
+            }
+        }
+        Log.I("Rx", "已在 PC 端手动断开，并通知手机恢复音量");
         _remote = null;
         _sessionId = 0;
     }
