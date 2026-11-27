@@ -35,7 +35,6 @@ class MainActivity : Activity() {
     private const val KEY_KEEP_AWAKE = "keep_awake"
         private const val REQ_PERM = 1001
         private const val REQ_PROJECTION = 1002
-        private const val REQ_SHARE = 1003
         private val IP_PATTERN = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     }
 
@@ -72,8 +71,6 @@ class MainActivity : Activity() {
 
     private var pendingGeneric: GenericTarget? = null
     private var afterPermission: (() -> Unit)? = null
-    private var pendingShareFile: java.io.File? = null
-    private var pendingShareCount = 0
 
     private val refreshTask = object : Runnable {
         override fun run() {
@@ -103,6 +100,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Logger.init(applicationContext)
+        // 清理上次分享遗留的导出文件：重启程序时分享目标早已读取完毕，删除安全。
+        Logger.cleanupOldExports(this)
         VolumeGuard.restore(this, "应用启动自检")
         // 读回上次保存的 IP 与端口：自动发现到的端口可能不是默认值，进程重启后不能丢
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -530,18 +529,6 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_SHARE) {
-            // 分享面板关闭、回到本界面：目标应用已读完文件，此时清理才安全。
-            // 系统分享不回传真假成功，无论发送还是取消，回到这里都清理。
-            val shared = pendingShareFile
-            pendingShareFile = null
-            if (shared != null) {
-                val cleared = Logger.cleanupAfterShare(this, shared)
-                val n = pendingShareCount
-                announce(if (n > 1) "已把 $n 个日志合并分享，回到程序后清空 $cleared 个本地文件" else "分享结束，已清空 $cleared 个本地文件")
-            }
-            return
-        }
         if (requestCode != REQ_PROJECTION) return
         if (resultCode != RESULT_OK || data == null) {
             pendingGeneric = null
@@ -588,34 +575,32 @@ class MainActivity : Activity() {
     }
 
     private fun shareLogsAndClear() {
-        val prepared = Logger.prepareShareFile(this)
-        if (prepared == null) {
+        // 先清理上次分享遗留的导出文件（其分享目标早已读取完毕），避免累积。
+        Logger.cleanupOldExports(this)
+        val export = Logger.prepareShareFile(this)
+        if (export == null) {
             announce("暂无可分享的日志")
             showTip("应用私有目录里还没有日志。连接过一次之后才会有。")
             return
         }
-        val (file, count) = prepared
-        val rel = file.relativeTo(filesDir).path.replace('\\', '/')
+        val rel = export.relativeTo(filesDir).path.replace('\\', '/')
         val uri = Uri.parse("content://caileinet.audiolink.logfiles/$rel")
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = if (file.name.endsWith(".zip")) "application/zip" else "text/plain"
+            type = "text/plain"
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, "PhoneAudioLink 日志")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
-            pendingShareFile = file
-            pendingShareCount = count
-            startActivityForResult(Intent.createChooser(intent, "分享日志"), REQ_SHARE)
+            startActivity(Intent.createChooser(intent, "分享日志"))
         } catch (e: Exception) {
-            pendingShareFile = null
-            Logger.e("Activity", "唤起系统分享失败，未删除文件", e)
-            showTip("唤起系统分享失败，日志文件保留在应用私有目录 files/logs。")
+            Logger.e("Activity", "唤起系统分享失败", e)
+            showTip("唤起系统分享失败，日志导出文件保留在 files/logs。")
             return
         }
-        // 不能立即删除：分享目标应用要在分享面板里异步读取该文件，立即删会导致读不到。
-        // 改为分享结束、回到本界面（onActivityResult）后再清理。
-        announce("已唤起系统分享，分享结束回到程序后自动清理本地日志")
+        // 导出文件不在这里删除：目标应用异步读取，立即删会读不到。
+        // 原始会话日志已在 prepareShareFile 里清空；导出文件留待下次分享或重启时清理。
+        announce("已唤起系统分享。原始日志已清空，导出文件会在下次分享或重启程序时自动删除")
     }
 
     private fun isIgnoringBattery(): Boolean = try {

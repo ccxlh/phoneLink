@@ -151,20 +151,20 @@ object Logger {
     }
 
     /**
-     * 准备用于系统分享的文件：
+     * 准备用于系统分享的导出文件（始终生成独立副本，绝不直接分享正在写的会话文件）：
      * - 没有非空日志返回 null；
-     * - 只有一个非空会话文件时直接返回该文件；
-     * - 多个时把所有内容合并成 filesDir 下的一个 log-export-*.txt 再返回。
-     * 返回 (待分享文件, 原始会话文件数)。
+     * - 不论一个还是多个会话文件，都把内容写入 files/logs/log-export-*.txt（多个时带文件名分隔）；
+     * - 随后清空原始会话日志（内容已保存在导出文件里），返回导出文件。
+     * 导出文件不在分享后立即删除：分享目标应用是异步读取的，立即删会读不到。
+     * 改为下次分享或重启程序时由 cleanupOldExports 统一清理。
      */
-    fun prepareShareFile(ctx: Context): Pair<File, Int>? {
+    fun prepareShareFile(ctx: Context): File? {
         synchronized(lock) {
             val files = logDir(ctx)
                 .listFiles { f -> f.isFile && f.name.startsWith("session-") && f.name.endsWith(".log") }
                 ?.sortedBy { it.name }
                 ?.filter { it.length() > 0 } ?: emptyList()
             if (files.isEmpty()) return null
-            if (files.size == 1) return files[0] to 1
             val sb = StringBuilder()
             for (f in files) {
                 sb.append("=== ").append(f.name).append(" ===\n")
@@ -175,28 +175,30 @@ object Logger {
                 sb.append('\n')
             }
             val export = File(
-                ctx.filesDir,
+                logDir(ctx),
                 "log-export-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date()) + ".txt"
             )
             return try {
                 export.writeText(sb.toString())
-                export to files.size
+                deleteAllSessions(ctx)
+                export
             } catch (e: Exception) {
-                Log.w(TAG, "合并日志失败", e)
+                Log.w(TAG, "导出日志失败", e)
                 null
             }
         }
     }
 
-    /** 分享成功后清理：删除全部会话日志，并删除合并产生的临时文件（若有）。返回清理的会话文件数。 */
-    fun cleanupAfterShare(ctx: Context, shared: File): Int {
+    /** 清理历史分享遗留的导出文件（log-export-*.txt）。在下次分享前与程序启动时调用，此时分享目标早已读取完毕。 */
+    fun cleanupOldExports(ctx: Context) {
         synchronized(lock) {
-            val cleared = deleteAllSessions(ctx)
-            try {
-                if (shared.name.startsWith("log-export-") && shared.exists()) shared.delete()
-            } catch (_: Exception) {
-            }
-            return cleared
+            logDir(ctx).listFiles { f -> f.isFile && f.name.startsWith("log-export-") }
+                ?.forEach {
+                    try {
+                        it.delete()
+                    } catch (_: Exception) {
+                    }
+                }
         }
     }
 
