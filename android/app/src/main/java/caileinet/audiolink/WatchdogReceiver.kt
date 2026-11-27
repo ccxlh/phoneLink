@@ -20,7 +20,7 @@ class WatchdogReceiver : BroadcastReceiver() {
 
         val last = VolumeGuard.lastAlive(context)
         val now = System.currentTimeMillis()
-        if (now - last > 25_000) {
+        if (now - last > 12_000) {
             Logger.w("Watchdog", "服务已不在运行（上次心跳 ${now - last}ms 前），恢复音量")
             VolumeGuard.restore(context, "看门狗")
         }

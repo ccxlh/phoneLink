@@ -105,7 +105,7 @@ object VolumeGuard {
         }
     }
 
-    private fun isKeyguardLocked(ctx: Context): Boolean = try {
+    fun isKeyguardLocked(ctx: Context): Boolean = try {
         val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
         km.isKeyguardLocked
     } catch (_: Exception) {
