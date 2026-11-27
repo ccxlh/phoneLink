@@ -150,5 +150,55 @@ object Logger {
         }
     }
 
+    /**
+     * 准备用于系统分享的文件：
+     * - 没有非空日志返回 null；
+     * - 只有一个非空会话文件时直接返回该文件；
+     * - 多个时把所有内容合并成 filesDir 下的一个 log-export-*.txt 再返回。
+     * 返回 (待分享文件, 原始会话文件数)。
+     */
+    fun prepareShareFile(ctx: Context): Pair<File, Int>? {
+        synchronized(lock) {
+            val files = logDir(ctx)
+                .listFiles { f -> f.isFile && f.name.startsWith("session-") && f.name.endsWith(".log") }
+                ?.sortedBy { it.name }
+                ?.filter { it.length() > 0 } ?: emptyList()
+            if (files.isEmpty()) return null
+            if (files.size == 1) return files[0] to 1
+            val sb = StringBuilder()
+            for (f in files) {
+                sb.append("=== ").append(f.name).append(" ===\n")
+                try {
+                    sb.append(f.readText())
+                } catch (_: Exception) {
+                }
+                sb.append('\n')
+            }
+            val export = File(
+                ctx.filesDir,
+                "log-export-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date()) + ".txt"
+            )
+            return try {
+                export.writeText(sb.toString())
+                export to files.size
+            } catch (e: Exception) {
+                Log.w(TAG, "合并日志失败", e)
+                null
+            }
+        }
+    }
+
+    /** 分享成功后清理：删除全部会话日志，并删除合并产生的临时文件（若有）。返回清理的会话文件数。 */
+    fun cleanupAfterShare(ctx: Context, shared: File): Int {
+        synchronized(lock) {
+            val cleared = deleteAllSessions(ctx)
+            try {
+                if (shared.name.startsWith("log-export-") && shared.exists()) shared.delete()
+            } catch (_: Exception) {
+            }
+            return cleared
+        }
+    }
+
     fun path(): String = file?.absolutePath ?: ""
 }

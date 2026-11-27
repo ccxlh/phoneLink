@@ -3,8 +3,6 @@ package caileinet.audiolink
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -266,14 +264,14 @@ class MainActivity : Activity() {
         })
 
         root.addView(Button(this).apply {
-            text = "获取日志"
+            text = "分享日志"
             textSize = 16f
             minHeight = dp(52)
-            setOnClickListener { copyLogsAndClear() }
+            setOnClickListener { shareLogsAndClear() }
         })
 
         root.addView(TextView(this).apply {
-            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。点停止只停止连接，不会自动复制或清空日志；需要日志时点获取日志，会把所有日志复制到剪贴板，复制成功后才清空。"
+            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。点停止只停止连接，不会自动清空日志；需要日志时点分享日志，单个文件直接唤起系统分享，多个文件先合并成一个再分享，成功唤起分享面板后清空本地日志。"
             textSize = 14f
             setPadding(0, dp(18), 0, 0)
         })
@@ -571,26 +569,35 @@ class MainActivity : Activity() {
 
     private fun stopOnly() {
         startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
-        announce("正在停止。日志不会清空，需要时点获取日志")
+        announce("正在停止。日志不会清空，需要时点分享日志")
     }
 
-    private fun copyLogsAndClear() {
-        val (files, chars, text) = Logger.readAllSessions(this)
-        if (files == 0 || chars == 0) {
-            announce("暂无可复制的日志")
+    private fun shareLogsAndClear() {
+        val prepared = Logger.prepareShareFile(this)
+        if (prepared == null) {
+            announce("暂无可分享的日志")
             showTip("应用私有目录里还没有日志。连接过一次之后才会有。")
             return
         }
+        val (file, count) = prepared
+        val rel = file.relativeTo(filesDir).path.replace('\\', '/')
+        val uri = Uri.parse("content://caileinet.audiolink.logfiles/$rel")
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = if (file.name.endsWith(".zip")) "application/zip" else "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "PhoneAudioLink 日志")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         try {
-            getSystemService(ClipboardManager::class.java)
-                .setPrimaryClip(ClipData.newPlainText("PhoneAudioLink 日志", text))
+            startActivity(Intent.createChooser(intent, "分享日志"))
         } catch (e: Exception) {
-            Logger.e("Activity", "复制日志失败，未删除文件", e)
-            showTip("复制失败，日志文件保留在应用私有目录 files/logs。")
+            Logger.e("Activity", "唤起系统分享失败，未删除文件", e)
+            showTip("唤起系统分享失败，日志文件保留在应用私有目录 files/logs。")
             return
         }
-        val cleared = Logger.deleteAllSessions(this)
-        announce("已复制 $files 个日志文件、$chars 个字符到剪贴板，随后清空 $cleared 个文件")
+        // 系统分享面板不回传“是否真的发送成功”，成功唤起分享面板后即清理本地日志（含合并临时文件）
+        val cleared = Logger.cleanupAfterShare(this, file)
+        announce(if (count > 1) "已把 $count 个日志合并分享，随后清空 $cleared 个本地文件" else "已分享日志，随后清空 $cleared 个本地文件")
     }
 
     private fun isIgnoringBattery(): Boolean = try {

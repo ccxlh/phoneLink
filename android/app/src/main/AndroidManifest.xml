@@ -59,6 +59,12 @@
             android:name=".WatchdogReceiver"
             android:exported="false" />
 
+        <provider
+            android:name=".LogFileProvider"
+            android:authorities="caileinet.audiolink.logfiles"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
     </application>
 
 </manifest>
