@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
 import android.graphics.PixelFormat
@@ -72,7 +75,7 @@ class CaptureService : Service() {
     private var dlnaControl = ""
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var keepAwakeView: View? = null
+    @Volatile private var keepAwakeView: View? = null
     private var keepAwakeRequested = false
     private var volumeObserver: ContentObserver? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -97,10 +100,39 @@ class CaptureService : Service() {
         }
     }
 
+    /**
+     * 锁屏瞬间系统会拒绝改音量（setStreamVolume 回读仍为 0），导致音量残留。
+     * 此时服务不退出，靠这个监听在解锁/亮屏时重试恢复，成功后再真正停止。
+     */
+    private val unlockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action != Intent.ACTION_USER_PRESENT && action != Intent.ACTION_SCREEN_ON) return
+            if (state != CaptureState.STOPPED || !VolumeGuard.isMuted(this@CaptureService)) return
+            val restored = VolumeGuard.restore(this@CaptureService, "服务解锁重试")
+            if (restored >= 0 || !VolumeGuard.isMuted(this@CaptureService)) {
+                Logger.i("Service", "解锁后音量已恢复，停止服务")
+                AlarmScheduler.cancel(this@CaptureService)
+                stopForegroundCompat()
+                stopSelf()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         Logger.init(applicationContext)
         createChannel()
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(unlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(unlockReceiver, filter)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -230,7 +262,7 @@ class CaptureService : Service() {
                 } else {
                     muteStatus = "未静音（手动关闭）"
                 }
-                if (keepAwakeRequested) acquireScreenLock()
+                if (keepAwakeRequested) handler.post { acquireScreenLock() }
                 state = CaptureState.STREAMING
                 status = "已连接 $displayName"
                 updateNotification("$status，$muteStatus")
@@ -396,12 +428,27 @@ class CaptureService : Service() {
         status = "已停止：" + reason
         muteStatus = if (restored >= 0) "音量已恢复到 $restored" else ""
         Logger.i("Service", "已停止，恢复音量结果 $restored")
-        stopForegroundCompat()
-        stopSelf()
+
+        if (VolumeGuard.isMuted(this)) {
+            // 音量没恢复（多为锁屏瞬间系统拒绝改音量）：保持前台服务存活，
+            // 等解锁监听重试恢复，成功后再退出；同时保留看门狗兜底。
+            Logger.w("Service", "音量尚未恢复，保持服务等待解锁重试")
+            status = "等待解锁恢复音量"
+            updateNotification(status)
+            AlarmScheduler.schedule(this)
+        } else {
+            AlarmScheduler.cancel(this)
+            stopForegroundCompat()
+            stopSelf()
+        }
         cleaning = false
     }
 
     override fun onDestroy() {
+        try {
+            unregisterReceiver(unlockReceiver)
+        } catch (_: Exception) {
+        }
         stopAll("服务销毁")
         super.onDestroy()
     }
@@ -465,11 +512,16 @@ class CaptureService : Service() {
     }
 
     private fun releaseLocks() {
-        try {
-            keepAwakeView?.let { getSystemService(WindowManager::class.java).removeView(it) }
-        } catch (_: Exception) {
-        }
+        val overlay = keepAwakeView
         keepAwakeView = null
+        if (overlay != null) {
+            handler.post {
+                try {
+                    getSystemService(WindowManager::class.java).removeView(overlay)
+                } catch (_: Exception) {
+                }
+            }
+        }
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
