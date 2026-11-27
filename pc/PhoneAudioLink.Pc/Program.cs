@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -38,6 +39,33 @@ internal static class Program
     private static WasapiOut? _output;
     private static bool _expectedStop;
     private static long _rebuildCount;
+    private static bool _keepAwake;
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint esFlags);
+    private const uint ES_CONTINUOUS = 0x80000000;
+    private const uint ES_SYSTEM_REQUIRED = 0x00000001;
+    private const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
+    /// <summary>
+    /// 串流期间阻止电脑休眠与自动锁屏，避免锁屏/睡眠把网络与音频挂起导致断流；
+    /// 停止串流时清除，恢复正常电源策略。这是现代 API，非弃用接口。
+    /// </summary>
+    private static void SyncKeepAwake(bool streaming)
+    {
+        if (streaming == _keepAwake) return;
+        _keepAwake = streaming;
+        if (streaming)
+        {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+            Log.I("Power", "串流中：已阻止电脑休眠与自动锁屏");
+        }
+        else
+        {
+            SetThreadExecutionState(ES_CONTINUOUS);
+            Log.I("Power", "已停止串流：恢复电脑正常电源策略");
+        }
+    }
 
     private static async Task Main(string[] args)
     {
@@ -93,6 +121,8 @@ internal static class Program
                 Log.W("Out", $"输出流未在播放（状态 {_output.PlaybackState}），重建输出");
                 RebuildOutput(buffer);
             }
+
+            SyncKeepAwake(_streaming);
 
             if ((now - lastReport).TotalSeconds >= 2)
             {
