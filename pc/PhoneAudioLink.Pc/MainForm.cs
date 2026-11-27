@@ -87,6 +87,9 @@ public sealed class MainForm : Form
             Visible = true
         };
         _tray.DoubleClick += (_, _) => ShowWindow();
+        // 读屏软件的“激活”（回车）通常派发为单击而非双击，这里单击左键也打开主界面，
+        // 保证键盘回车能打开窗口；右键仍弹出菜单。
+        _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
 
         _timer.Tick += (_, _) => RefreshStatus();
         _timer.Start();

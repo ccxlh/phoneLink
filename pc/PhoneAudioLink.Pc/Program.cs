@@ -14,6 +14,15 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        // 单实例限制：同一用户会话下只允许一个进程。已有实例时提示并退出，不启动新进程。
+        using var mutex = new Mutex(true, @"Local\PhoneAudioLink.Pc.SingleInstance", out var createdNew);
+        if (!createdNew)
+        {
+            MessageBox.Show("PhoneAudioLink PC 接收端已在运行，请勿重复启动。\n如需打开主界面，请在托盘图标上操作。",
+                "程序已在运行", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         var console = Array.Exists(args, a => a == "--console");
         var port = Config.Load().Port;
         for (var i = 0; i < args.Length - 1; i++)
