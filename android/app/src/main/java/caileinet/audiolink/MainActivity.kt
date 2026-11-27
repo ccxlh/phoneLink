@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private const val KEY_KEEP_AWAKE = "keep_awake"
         private const val REQ_PERM = 1001
         private const val REQ_PROJECTION = 1002
+        private const val REQ_SHARE = 1003
         private val IP_PATTERN = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     }
 
@@ -71,6 +72,8 @@ class MainActivity : Activity() {
 
     private var pendingGeneric: GenericTarget? = null
     private var afterPermission: (() -> Unit)? = null
+    private var pendingShareFile: java.io.File? = null
+    private var pendingShareCount = 0
 
     private val refreshTask = object : Runnable {
         override fun run() {
@@ -527,6 +530,18 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SHARE) {
+            // 分享面板关闭、回到本界面：目标应用已读完文件，此时清理才安全。
+            // 系统分享不回传真假成功，无论发送还是取消，回到这里都清理。
+            val shared = pendingShareFile
+            pendingShareFile = null
+            if (shared != null) {
+                val cleared = Logger.cleanupAfterShare(this, shared)
+                val n = pendingShareCount
+                announce(if (n > 1) "已把 $n 个日志合并分享，回到程序后清空 $cleared 个本地文件" else "分享结束，已清空 $cleared 个本地文件")
+            }
+            return
+        }
         if (requestCode != REQ_PROJECTION) return
         if (resultCode != RESULT_OK || data == null) {
             pendingGeneric = null
@@ -589,15 +604,18 @@ class MainActivity : Activity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
-            startActivity(Intent.createChooser(intent, "分享日志"))
+            pendingShareFile = file
+            pendingShareCount = count
+            startActivityForResult(Intent.createChooser(intent, "分享日志"), REQ_SHARE)
         } catch (e: Exception) {
+            pendingShareFile = null
             Logger.e("Activity", "唤起系统分享失败，未删除文件", e)
             showTip("唤起系统分享失败，日志文件保留在应用私有目录 files/logs。")
             return
         }
-        // 系统分享面板不回传“是否真的发送成功”，成功唤起分享面板后即清理本地日志（含合并临时文件）
-        val cleared = Logger.cleanupAfterShare(this, file)
-        announce(if (count > 1) "已把 $count 个日志合并分享，随后清空 $cleared 个本地文件" else "已分享日志，随后清空 $cleared 个本地文件")
+        // 不能立即删除：分享目标应用要在分享面板里异步读取该文件，立即删会导致读不到。
+        // 改为分享结束、回到本界面（onActivityResult）后再清理。
+        announce("已唤起系统分享，分享结束回到程序后自动清理本地日志")
     }
 
     private fun isIgnoringBattery(): Boolean = try {
