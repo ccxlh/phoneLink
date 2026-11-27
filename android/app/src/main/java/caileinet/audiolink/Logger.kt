@@ -16,9 +16,12 @@ object Logger {
 
     private const val TAG = "PhoneAudioLink"
     private const val DIR = "logs"
+    private const val MAX_FILE_BYTES = 1L * 1024 * 1024
+    private const val MAX_FILES = 10
     private val lock = Any()
     private val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
     private var file: File? = null
+    private var appCtx: Context? = null
 
     private fun logDir(ctx: Context): File = File(ctx.filesDir, DIR).apply {
         if (!exists()) mkdirs()
@@ -26,6 +29,7 @@ object Logger {
 
     fun init(ctx: Context) {
         synchronized(lock) {
+            appCtx = ctx.applicationContext
             if (file != null) return
             newSessionLocked(ctx)
         }
@@ -53,6 +57,23 @@ object Logger {
         } catch (e: Exception) {
             Log.w(TAG, "日志文件创建失败", e)
         }
+        pruneLocked(dir)
+    }
+
+    /** 文件总数超过上限时删除最旧的（按文件名即时间排序），保留当前正在写的文件。 */
+    private fun pruneLocked(dir: File) {
+        try {
+            val cur = file
+            val files = dir.listFiles { x -> x.isFile && x.name.startsWith("session-") && x.name.endsWith(".log") }
+                ?.sortedBy { it.name } ?: return
+            var excess = files.size - MAX_FILES
+            for (f in files) {
+                if (excess <= 0) break
+                if (cur != null && f.absolutePath == cur.absolutePath) continue
+                if (f.delete()) excess--
+            }
+        } catch (_: Exception) {
+        }
     }
 
     fun i(tag: String, message: String) {
@@ -75,6 +96,11 @@ object Logger {
             val f = file ?: return
             try {
                 f.appendText("${stamp.format(Date())} $level [$tag] $message\n")
+                // 单文件超过上限即滚到新文件，避免单个会话日志无限增长
+                if (f.length() >= MAX_FILE_BYTES) {
+                    val ctx = appCtx
+                    if (ctx != null) newSessionLocked(ctx)
+                }
             } catch (_: Exception) {
             }
         }
