@@ -12,7 +12,7 @@
 
 ## 后续计划
 
-见 `docs/roadmap.md`。概要：M2 音频质量（变速重采样、弱网 Opus）、M3 PC 端形态（托盘、热键，开机自启不做）、M4 画面与声音一起投到 PC、M5 通用协议推送（先 DLNA，再评估 Cast 与 AirPlay）。
+见 `docs/roadmap.md`。概要：M2 音频质量核心已交付（变速重采样、节拍发送、自适应水位），弱网 Opus 暂缓；M3 PC 端形态（托盘、热键，开机自启不做）；M4 画面与声音一起投到 PC；M5 通用协议推送已交付 DLNA 与 AirPlay 音频，Cast 与 AirPlay 2 为候选。
 
 ## 目录
 
@@ -33,14 +33,16 @@ PC 端：
 dotnet build pc/PhoneAudioLink.Pc/PhoneAudioLink.Pc.csproj -c Release
 ```
 
-Android 端（需 JDK 21 与 Android SDK，路径写在 `android/local.properties`）：
+Android 端（需 JDK 21 与 Android SDK，路径写在 `android/local.properties`；release 签名密钥配置在 `android/keystore.properties`，不入库）：
 
 ```
 set JAVA_HOME=D:\AI\VisualStudio\Shared\Android\openjdk\jdk-21.0.8
 set GRADLE_USER_HOME=D:\AI\gradle-home
 cd android
-D:\AI\gradle-8.14\bin\gradle.bat assembleDebug
+D:\AI\gradle-8.14\bin\gradle.bat assembleRelease
 ```
+
+调试包用 `assembleDebug`。
 
 ## 发布 PC 端
 
