@@ -124,15 +124,26 @@ class AirPlay2Sender(
                 return
             }
 
+            // ---- GET /info（部分设备要求先取信息再配对；失败不致命）----
+            try {
+                val info = rtsp("GET", "/info", mapOf("Accept" to "application/x-apple-binary-plist"))
+                Logger.i("AP2", "GET /info 代码 ${info.first}")
+            } catch (e: Exception) {
+                Logger.w("AP2", "GET /info 失败（忽略）：${e.message}")
+            }
+
             // ---- transient pair-setup（明文阶段）----
+            // X-Apple-HKP:4 声明 transient 配对，缺这个头部分接收端（如小米）会直接拒绝
+            val hkp = mapOf("X-Apple-HKP" to "4")
             val srp = HapCrypto.SrpClient()
             val m1 = HapCrypto.tlvEncode(
                 6 to byteArrayOf(1),   // state M1
                 0 to byteArrayOf(0),   // method PairSetup
                 19 to byteArrayOf(0x10) // flags Transient
             )
-            val r1 = rtsp("POST", "/pair-setup", body = m1, contentType = "application/octet-stream")
+            val r1 = rtsp("POST", "/pair-setup", hkp, m1, "application/octet-stream")
             if (r1.first != 200) {
+                Logger.w("AP2", "pair-setup M1 被拒：代码 ${r1.first} 头 ${r1.second} 体 ${r1.third.take(64).joinToString("") { "%02x".format(it) }}")
                 onDisconnected("设备拒绝配对（代码 ${r1.first}，可能要求 PIN 或苹果认证）")
                 return
             }
@@ -150,8 +161,9 @@ class AirPlay2Sender(
                 3 to pubA,
                 4 to proofM1
             )
-            val r2 = rtsp("POST", "/pair-setup", body = m3, contentType = "application/octet-stream")
+            val r2 = rtsp("POST", "/pair-setup", hkp, m3, "application/octet-stream")
             if (r2.first != 200) {
+                Logger.w("AP2", "pair-setup M3 被拒：代码 ${r2.first} 头 ${r2.second}")
                 onDisconnected("配对验证失败（代码 ${r2.first}）")
                 return
             }
@@ -172,8 +184,9 @@ class AirPlay2Sender(
             // ---- pair-verify（加密阶段）----
             val (xSk, xPk) = HapCrypto.x25519KeyPair()
             val v1 = HapCrypto.tlvEncode(6 to byteArrayOf(1), 3 to xPk)
-            val vr1 = rtsp("POST", "/pair-verify", body = v1, contentType = "application/octet-stream")
+            val vr1 = rtsp("POST", "/pair-verify", hkp, v1, "application/octet-stream")
             if (vr1.first != 200) {
+                Logger.w("AP2", "pair-verify M1 被拒：代码 ${vr1.first} 头 ${vr1.second}")
                 onDisconnected("pair-verify 失败（代码 ${vr1.first}）")
                 return
             }
@@ -190,8 +203,9 @@ class AirPlay2Sender(
             val subTlv = HapCrypto.tlvEncode(1 to idBytes, 10 to sig)
             val enc3 = HapCrypto.chachaEncrypt(verifyKey, HapCrypto.msgNonce("PV-Msg03"), null, subTlv)
             val v3 = HapCrypto.tlvEncode(6 to byteArrayOf(3), 5 to enc3)
-            val vr2 = rtsp("POST", "/pair-verify", body = v3, contentType = "application/octet-stream")
+            val vr2 = rtsp("POST", "/pair-verify", hkp, v3, "application/octet-stream")
             if (vr2.first != 200) {
+                Logger.w("AP2", "pair-verify M3 被拒：代码 ${vr2.first} 头 ${vr2.second}")
                 onDisconnected("pair-verify 完成失败（代码 ${vr2.first}）")
                 return
             }
@@ -203,13 +217,6 @@ class AirPlay2Sender(
             sharedSecret = xShared
             channel.rekey(xShared)
             Logger.i("AP2", "pair-verify 完成，控制通道已重新密钥化")
-
-            // ---- GET /info（可选，部分设备需要）----
-            try {
-                rtsp("GET", "/info", mapOf("Accept" to "application/x-apple-binary-plist"))
-            } catch (e: Exception) {
-                Logger.w("AP2", "GET /info 失败（忽略）：${e.message}")
-            }
 
             // ---- 本地 UDP 服务 ----
             audioSocket = DatagramSocket()
@@ -332,7 +339,8 @@ class AirPlay2Sender(
             val sb = StringBuilder()
             sb.append("$method rtsp://$localIp/$sessionIdNum$path RTSP/1.0\r\n")
             sb.append("CSeq: ${++cSeq}\r\n")
-            sb.append("User-Agent: PhoneAudioLink/1.0\r\n")
+            sb.append("User-Agent: AirPlay/550.10\r\n")
+            sb.append("X-Apple-Client-Name: PhoneAudioLink\r\n")
             sb.append("Client-Instance: $clientInstance\r\n")
             sb.append("DACP-ID: $clientInstance\r\n")
             sb.append("Active-Remote: $activeRemote\r\n")

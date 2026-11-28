@@ -44,8 +44,9 @@ object RaopDiscovery {
             if (host == null) return
             val name = info.serviceName.substringAfter('@', info.serviceName)
             val ap2 = isAp2(info.attributes)
+            val ft = info.attributes["ft"]?.toString(Charsets.US_ASCII) ?: ""
             devices.add(Device(name, host, info.port, ap2))
-            Logger.i("Raop", "发现设备 $name $host:${info.port} AirPlay2=$ap2")
+            Logger.i("Raop", "发现设备 $name $host:${info.port} AirPlay2=$ap2 ft=$ft")
         }
 
         val discoveryListener: NsdManager.DiscoveryListener
