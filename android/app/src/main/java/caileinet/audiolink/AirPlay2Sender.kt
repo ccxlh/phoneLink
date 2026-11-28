@@ -26,11 +26,11 @@ import kotlin.random.Random
 
 /**
  * AirPlay 2 音频推送（实时音频，社区逆向协议，流程对齐 owntone/cliairplay）：
- * 1. RTSP over TCP：OPTIONS → /pair-setup（HomeKit transient 配对，SRP6a，PIN 3939）
- * 2. 配对成功后控制通道切换为 ChaCha20-Poly1305 加密（HAP 帧格式）
- * 3. /pair-verify（X25519 + Ed25519）→ 用 X25519 共享密钥重新密钥化控制通道
- * 4. SETUP（会话，二进制 plist，NTP 计时）→ SETUP（流，ALAC/44100/16/2，type 96 实时）
- * 5. RECORD → 音量 → UDP 推送加密 RTP（ALAC 未压缩帧）+ NTP sync + timing/重传应答
+ * 1. RTSP over TCP：OPTIONS → GET /info → /pair-setup（HomeKit transient 配对，SRP6a，PIN 3939）
+ * 2. 配对成功后控制通道切换为 ChaCha20-Poly1305 加密（HAP 帧格式，SRP 会话密钥）；
+ *    transient 模式不做 pair-verify，音频密钥取 SRP 会话密钥前 32 字节
+ * 3. SETUP（会话，二进制 plist，NTP 计时）→ SETUP（流，ALAC/44100/16/2，type 96 实时）
+ * 4. RECORD → 音量 → UDP 推送加密 RTP（ALAC 未压缩帧）+ NTP sync + timing/重传应答
  *
  * 仅支持允许「所有人/同一网络」临时配对的接收端；强制 MFi/FairPlay 或要求 PIN 的设备会失败。
  */
@@ -54,9 +54,13 @@ class AirPlay2Sender(
     @Volatile private var running = false
     @Volatile private var disposed = false
 
-    private val sessionIdNum = Random.nextLong(1, Long.MAX_VALUE)
+    // 会话 ID 必须落在 32 位内：部分接收端（如小米）按 uint32 解析 URL 里的会话号，
+    // 超长会导致 SETUP 被静默丢弃（owntone 亦用 uint32）。
+    private val sessionIdNum = Random.nextInt(1, Int.MAX_VALUE).toLong()
+    // streamConnectionID 用完整 64 位（cidermill/pyatv 均按 u64 编码），部分接收端按 64 位解析
+    private val streamConnId = Random.nextLong(1, Long.MAX_VALUE)
     private val sessionUUID = UUID.randomUUID().toString().uppercase()
-    private val streamConnectionID = Random.nextLong(1, Long.MAX_VALUE)
+    private val streamConnectionID = sessionIdNum
     private val deviceIDColon = run {
         val b = Random.nextBytes(6)
         b.joinToString(":") { "%02X".format(it) }
@@ -90,6 +94,11 @@ class AirPlay2Sender(
     private var serverDataPort = 0
     private var serverControlPort = 0
     private var deviceAddress: InetAddress? = null
+    // 会话 SETUP 应答里设备指定的事件端口与计时端口
+    private var deviceTimingPort = 0
+    @Volatile private var timingOffset = 0L
+    private var eventSocket: Socket? = null
+    private var eventChannel: HapChannel? = null
 
     private val historyLock = Any()
     private val history = object : LinkedHashMap<Int, ByteArray>(HISTORY_SIZE, 0.75f, false) {
@@ -128,6 +137,23 @@ class AirPlay2Sender(
             try {
                 val info = rtsp("GET", "/info", mapOf("Accept" to "application/x-apple-binary-plist"))
                 Logger.i("AP2", "GET /info 代码 ${info.first}")
+                try {
+                    val d = com.dd.plist.PropertyListParser.parse(info.third) as com.dd.plist.NSDictionary
+                    Logger.i("AP2", "/info 全量：${d.getHashMap()}")
+                    val af = d.objectForKey("supportedAudioFormatsExtended") as? com.dd.plist.NSDictionary
+                    if (af != null) {
+                        val arr = af.objectForKey("audioStream") as? com.dd.plist.NSArray
+                        if (arr != null) {
+                            for (i in 0 until arr.count()) {
+                                val el = arr.objectAtIndex(i)
+                                if (el is com.dd.plist.NSDictionary) Logger.i("AP2", "/info audioStream[$i]：${el.getHashMap()}")
+                                else Logger.i("AP2", "/info audioStream[$i]：$el")
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Logger.w("AP2", "/info 解析失败：${e.message}")
+                }
             } catch (e: Exception) {
                 Logger.w("AP2", "GET /info 失败（忽略）：${e.message}")
             }
@@ -174,72 +200,66 @@ class AirPlay2Sender(
                 return
             }
             val shared64 = srp.sessionKey
-            Logger.i("AP2", "transient 配对完成，启用控制通道加密")
 
             // ---- 控制通道加密（SRP 会话密钥）----
+            // transient 模式不做 pair-verify：控制通道直接用 SRP 会话密钥加密，
+            // 音频密钥取 SRP 会话密钥前 32 字节（与 owntone/ap2-receiver 一致；
+            // 小米 Sound 2 Pro 对 /pair-verify 返回 400，证实它只走 transient 两步）。
             val channel = HapChannel(plainIn!!, plainOut!!)
             channel.rekey(shared64)
             hap = channel
-
-            // ---- pair-verify（加密阶段）----
-            val (xSk, xPk) = HapCrypto.x25519KeyPair()
-            val v1 = HapCrypto.tlvEncode(6 to byteArrayOf(1), 3 to xPk)
-            val vr1 = rtsp("POST", "/pair-verify", hkp, v1, "application/octet-stream")
-            if (vr1.first != 200) {
-                Logger.w("AP2", "pair-verify M1 被拒：代码 ${vr1.first} 头 ${vr1.second}")
-                onDisconnected("pair-verify 失败（代码 ${vr1.first}）")
-                return
-            }
-            val vt2 = HapCrypto.tlvDecode(vr1.third)
-            val serverPk = vt2[3] ?: throw IllegalStateException("verify M2 缺少公钥")
-            val enc2 = vt2[5] ?: throw IllegalStateException("verify M2 缺少加密数据")
-            val xShared = HapCrypto.x25519Shared(xSk, serverPk)
-            val verifyKey = HapCrypto.hkdf("Pair-Verify-Encrypt-Salt", xShared, "Pair-Verify-Encrypt-Info")
-            // transient 模式没有设备长期公钥，无法也无需校验其签名
-            HapCrypto.tlvDecode(HapCrypto.chachaDecrypt(verifyKey, HapCrypto.msgNonce("PV-Msg02"), null, enc2))
-            val (edSk, _) = HapCrypto.ed25519KeyPair()
-            val idBytes = deviceIDColon.toByteArray(Charsets.US_ASCII)
-            val sig = HapCrypto.ed25519Sign(edSk, xPk + idBytes + serverPk)
-            val subTlv = HapCrypto.tlvEncode(1 to idBytes, 10 to sig)
-            val enc3 = HapCrypto.chachaEncrypt(verifyKey, HapCrypto.msgNonce("PV-Msg03"), null, subTlv)
-            val v3 = HapCrypto.tlvEncode(6 to byteArrayOf(3), 5 to enc3)
-            val vr2 = rtsp("POST", "/pair-verify", hkp, v3, "application/octet-stream")
-            if (vr2.first != 200) {
-                Logger.w("AP2", "pair-verify M3 被拒：代码 ${vr2.first} 头 ${vr2.second}")
-                onDisconnected("pair-verify 完成失败（代码 ${vr2.first}）")
-                return
-            }
-            val vt4 = HapCrypto.tlvDecode(vr2.third)
-            if (vt4.containsKey(7)) {
-                onDisconnected("设备拒绝了配对验证")
-                return
-            }
-            sharedSecret = xShared
-            channel.rekey(xShared)
-            Logger.i("AP2", "pair-verify 完成，控制通道已重新密钥化")
+            sharedSecret = shared64.copyOf(32)
+            Logger.i("AP2", "transient 配对完成，控制通道已加密")
 
             // ---- 本地 UDP 服务 ----
             audioSocket = DatagramSocket()
             controlSocket = DatagramSocket()
             timingSocket = DatagramSocket()
 
-            // ---- SETUP 会话 ----
+            // ---- SETUP 会话（字段对齐 pyatv/iOS，部分接收端需完整设备信息才接受流 SETUP）----
             val sessionPlist = NSDictionary().apply {
                 put("deviceID", NSString(deviceIDColon))
                 put("sessionUUID", NSString(sessionUUID))
                 put("timingPort", NSNumber(timingSocket!!.localPort))
                 put("timingProtocol", NSString("NTP"))
+                put("isMultiSelectAirPlay", NSNumber(true))
+                put("groupContainsGroupLeader", NSNumber(false))
+                put("macAddress", NSString(deviceIDColon))
+                put("model", NSString("iPhone14,3"))
+                put("name", NSString("PhoneAudioLink"))
+                put("osBuildVersion", NSString("20F66"))
+                put("osName", NSString("iPhone OS"))
+                put("osVersion", NSString("16.5"))
+                put("senderSupportsRelay", NSNumber(false))
+                put("sourceVersion", NSString("690.7.1"))
+                put("statsCollectionEnabled", NSNumber(false))
             }
             val setupSession = rtsp(
                 "SETUP", body = plistBytes(sessionPlist),
                 contentType = "application/x-apple-binary-plist"
             )
+            Logger.i("AP2", "会话 SETUP 应答 头=${setupSession.second} 体长=${setupSession.third.size} 体hex=${setupSession.third.joinToString("") { "%02x".format(it) }}")
             if (setupSession.first != 200) {
                 onDisconnected("会话 SETUP 失败（代码 ${setupSession.first}）")
                 return
             }
+            // 解析设备返回的事件端口 / 计时端口
+            val sessRoot = try {
+                PropertyListParser.parse(setupSession.third) as? NSDictionary
+            } catch (e: Exception) {
+                null
+            }
+            val eventPort = (sessRoot?.objectForKey("eventPort") as? NSNumber)?.intValue() ?: 0
+            deviceTimingPort = (sessRoot?.objectForKey("timingPort") as? NSNumber)?.intValue() ?: 0
+            Logger.i("AP2", "会话 SETUP 完成 eventPort=$eventPort timingPort=$deviceTimingPort")
+            // AirPlay 2 要求事件通道（TCP）必须先建立，否则设备不再应答后续 SETUP
+            if (eventPort > 0) {
+                openEventChannel(eventPort, shared64)
+            }
+            // 计时通道尽早启动：部分接收端需先收到计时请求才应答流 SETUP
+            Thread({ timingLoop() }, "dbao-ap2-timing").apply { isDaemon = true }.start()
 
-            // ---- SETUP 流 ----
+            // ---- SETUP 流（iOS 顺序：会话 SETUP → 流 SETUP → RECORD）----
             val stream = NSDictionary().apply {
                 put("audioFormat", NSNumber(0x40000)) // ALAC/44100/16/2
                 put("audioMode", NSString("default"))
@@ -253,14 +273,16 @@ class AirPlay2Sender(
                 put("sr", NSNumber(SAMPLE_RATE))
                 put("type", NSNumber(96))             // 96 = 实时音频
                 put("supportsDynamicStreamID", NSNumber(false))
-                put("streamConnectionID", NSNumber(streamConnectionID))
+                put("streamConnectionID", NSNumber(streamConnId))
             }
             val streamPlist = NSDictionary().apply { put("streams", NSArray(stream)) }
+            val streamBody = plistBytes(streamPlist)
             val setupStream = rtsp(
-                "SETUP", body = plistBytes(streamPlist),
+                "SETUP", path = "/streams/1", body = streamBody,
                 contentType = "application/x-apple-binary-plist"
             )
             if (setupStream.first != 200) {
+                Logger.w("AP2", "流 SETUP 应答 头=${setupStream.second} 体hex=${setupStream.third.joinToString("") { "%02x".format(it) }}")
                 onDisconnected("流 SETUP 失败（代码 ${setupStream.first}）")
                 return
             }
@@ -289,6 +311,17 @@ class AirPlay2Sender(
                 onDisconnected("设备拒绝开始播放（RECORD 失败 ${record.first}）")
                 return
             }
+            Logger.i("AP2", "RECORD 完成")
+
+            // ---- SETPEERS（告知对端地址列表，单接收端也需发送）----
+            try {
+                val peers = NSArray(NSString(host), NSString(localIp))
+                val peersBody = ByteArrayOutputStream().also { BinaryPropertyListWriter.write(peers, it) }.toByteArray()
+                val sp = rtsp("SETPEERS", body = peersBody, contentType = "/peer-list-changed")
+                Logger.i("AP2", "SETPEERS 代码 ${sp.first}")
+            } catch (e: Exception) {
+                Logger.w("AP2", "SETPEERS 失败（忽略）：${e.message}")
+            }
 
             // ---- 音量 ----
             try {
@@ -303,7 +336,6 @@ class AirPlay2Sender(
 
             // ---- 启动各循环 ----
             sendSync(true)
-            Thread({ timingLoop() }, "dbao-ap2-timing").apply { isDaemon = true }.start()
             Thread({ controlLoop() }, "dbao-ap2-control").apply { isDaemon = true }.start()
             Thread({ pacedSendLoop() }, "dbao-ap2-pace").apply {
                 isDaemon = true
@@ -338,8 +370,12 @@ class AirPlay2Sender(
         synchronized(rtspLock) {
             val sb = StringBuilder()
             sb.append("$method rtsp://$localIp/$sessionIdNum$path RTSP/1.0\r\n")
+            Logger.i("AP2", "RTSP 请求行 $method rtsp://$localIp/$sessionIdNum$path")
             sb.append("CSeq: ${++cSeq}\r\n")
             sb.append("User-Agent: AirPlay/550.10\r\n")
+            sb.append("X-Apple-ProtocolVersion: 1\r\n")
+            sb.append("X-Apple-Session-ID: ${sessionUUID.lowercase()}\r\n")
+            sb.append("X-Apple-StreamID: 1\r\n")
             sb.append("X-Apple-Client-Name: PhoneAudioLink\r\n")
             sb.append("Client-Instance: $clientInstance\r\n")
             sb.append("DACP-ID: $clientInstance\r\n")
@@ -539,7 +575,7 @@ class AirPlay2Sender(
         b[2] = 0
         b[3] = 7
         putIntBe(b, 4, ((pos - LATENCY_SAMPLES) and 0xFFFFFFFFL).toInt())
-        putLongBe(b, 8, ntpNow())
+        putLongBe(b, 8, ntpNow() + timingOffset)
         putIntBe(b, 16, (pos and 0xFFFFFFFFL).toInt())
         try {
             sock.send(DatagramPacket(b, b.size, addr, serverControlPort))
@@ -551,27 +587,31 @@ class AirPlay2Sender(
     private fun timingLoop() {
         val sock = timingSocket ?: return
         val buf = ByteArray(64)
+        try { sock.soTimeout = 1000 } catch (_: Exception) {}
         while (running) {
             val pkt = DatagramPacket(buf, buf.size)
             try {
                 sock.receive(pkt)
             } catch (_: Exception) {
-                if (running) continue else return
+                continue
             }
             if (pkt.length < 32) continue
             val type = buf[1].toInt() and 0x7F
-            if (type != 0x52) continue
-            val recvNtp = ntpNow()
+            if (type != 0x52) continue // 0xD2：接收端发来的计时请求，必须应答否则设备扣住流 SETUP
+            // 应答 0xD3：reftime 回显请求的 sendtime（24..31），recv/send 填本机当前 NTP 时钟。
+            // 发送端是时钟主，接收端靠这些应答跟随本机时钟。
+            val now = ntpNow()
             val resp = ByteArray(32)
             resp[0] = 0x80.toByte()
             resp[1] = 0xD3.toByte()
             resp[2] = 0
             resp[3] = 7
             System.arraycopy(buf, 24, resp, 8, 8)
-            putLongBe(resp, 16, recvNtp)
-            putLongBe(resp, 24, ntpNow())
+            putLongBe(resp, 16, now)
+            putLongBe(resp, 24, now)
             try {
                 sock.send(DatagramPacket(resp, resp.size, pkt.address, pkt.port))
+                Logger.i("AP2", "计时请求已应答 ${pkt.address}:${pkt.port}")
             } catch (_: Exception) {
             }
         }
@@ -656,6 +696,12 @@ class AirPlay2Sender(
         for (i in 0..7) buf[offset + i] = ((value ushr (56 - i * 8)) and 0xFF).toByte()
     }
 
+    private fun getLongBe(buf: ByteArray, offset: Int): Long {
+        var v = 0L
+        for (i in 0..7) v = (v shl 8) or (buf[offset + i].toLong() and 0xFF)
+        return v
+    }
+
     override fun stop() {
         if (disposed) return
         disposed = true
@@ -667,10 +713,68 @@ class AirPlay2Sender(
             } catch (_: Exception) {
             }
             try { rtspSocket?.close() } catch (_: Exception) {}
+            try { eventSocket?.close() } catch (_: Exception) {}
             try { audioSocket?.close() } catch (_: Exception) {}
             try { controlSocket?.close() } catch (_: Exception) {}
             try { timingSocket?.close() } catch (_: Exception) {}
         }.start()
+    }
+
+    // ------------------------------ 事件通道 ------------------------------
+
+    /**
+     * 建立到设备 eventPort 的 TCP 事件通道（HAP 加密，Events 通道密钥）。
+     * 设备经此通道下发播放事件，须逐条应答 200，否则设备判定通道失效。
+     * 该通道必须在会话 SETUP 后、流 SETUP 前建立，设备才会继续应答。
+     */
+    private fun openEventChannel(port: Int, shared64: ByteArray) {
+        try {
+            val sock = Socket()
+            sock.connect(InetSocketAddress(host, port), 4000)
+            sock.tcpNoDelay = true
+            sock.soTimeout = 0
+            val ch = HapChannel(sock.getInputStream(), sock.getOutputStream())
+            // 客户端在 Events 通道：加密用 Read 密钥、解密用 Write 密钥（与控制通道相反）
+            ch.rekey(shared64, "Events-Salt", "Events-Read-Encryption-Key", "Events-Write-Encryption-Key")
+            eventSocket = sock
+            eventChannel = ch
+            Logger.i("AP2", "事件通道已连接 $host:$port")
+            Thread({
+                try {
+                    while (!disposed) {
+                        // 读取一条完整 RTSP 事件（头 + Content-Length 体）
+                        val header = ArrayList<Byte>(128)
+                        var contentLength = 0
+                        while (true) {
+                            val b = ch.readByte()
+                            if (b < 0) return@Thread
+                            header.add(b.toByte())
+                            val n = header.size
+                            if (n >= 4 &&
+                                header[n - 4] == '\r'.code.toByte() && header[n - 3] == '\n'.code.toByte() &&
+                                header[n - 2] == '\r'.code.toByte() && header[n - 1] == '\n'.code.toByte()
+                            ) break
+                            if (n > 65536) return@Thread
+                        }
+                        val headers = String(header.toByteArray(), Charsets.US_ASCII)
+                        val m = Regex("Content-Length:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(headers)
+                        contentLength = m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                        var remaining = contentLength
+                        while (remaining > 0) {
+                            if (ch.readByte() < 0) return@Thread
+                            remaining--
+                        }
+                        Logger.i("AP2", "事件通道收到消息 头=${headers.replace("\r\n", " | ")} 体长=$contentLength")
+                        // 应答 200，保持通道存活
+                        ch.write("RTSP/1.0 200 OK\r\nServer: PhoneAudioLink/1.0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    }
+                } catch (e: Exception) {
+                    if (!disposed) Logger.w("AP2", "事件通道读取结束：${e.message}")
+                }
+            }, "ap2-events").start()
+        } catch (e: Exception) {
+            Logger.w("AP2", "事件通道连接失败（继续尝试）：${e.message}")
+        }
     }
 
     // ------------------------------ HAP 加密帧通道 ------------------------------
@@ -692,10 +796,15 @@ class AirPlay2Sender(
         private var buf = ByteArray(0)
         private var bufPos = 0
 
-        fun rekey(shared: ByteArray) {
+        fun rekey(
+            shared: ByteArray,
+            salt: String = "Control-Salt",
+            encInfo: String = "Control-Write-Encryption-Key",
+            decInfo: String = "Control-Read-Encryption-Key",
+        ) {
             synchronized(writeLock) {
-                writeKey = HapCrypto.hkdf("Control-Salt", shared, "Control-Write-Encryption-Key")
-                readKey = HapCrypto.hkdf("Control-Salt", shared, "Control-Read-Encryption-Key")
+                writeKey = HapCrypto.hkdf(salt, shared, encInfo)
+                readKey = HapCrypto.hkdf(salt, shared, decInfo)
                 outCounter = 0
                 inCounter = 0
                 buf = ByteArray(0)
