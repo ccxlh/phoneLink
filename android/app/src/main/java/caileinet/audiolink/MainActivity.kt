@@ -74,6 +74,8 @@ class MainActivity : Activity() {
     private var pendingGeneric: GenericTarget? = null
     private var afterPermission: (() -> Unit)? = null
 
+    private var lastAnnouncedStatus: String? = null
+
     private val refreshTask = object : Runnable {
         override fun run() {
             val state = CaptureService.state
@@ -93,6 +95,12 @@ class MainActivity : Activity() {
             }
             actionButton.contentDescription = actionButton.text
             genericStatusView.text = CaptureService.status
+            // 状态变化时同步播报，避免读屏停留在「等待应答」不跟随连接结果
+            val curStatus = CaptureService.status
+            if (curStatus != lastAnnouncedStatus) {
+                lastAnnouncedStatus = curStatus
+                announce(curStatus)
+            }
             val active = state == CaptureState.CONNECTING || state == CaptureState.STREAMING
             genericStopButton.isEnabled = active
             handler.postDelayed(this, 400)
@@ -328,7 +336,7 @@ class MainActivity : Activity() {
         root.addView(genericStopButton)
 
         root.addView(TextView(this).apply {
-            text = "说明：DLNA 设备自身缓冲较大，延迟比 PC 连接高，适合听音乐。AirPlay 走社区公开的 RAOP 音频协议，支持 shairport-sync、旧款 AirPort Express 等 AirPlay 1 接收端；仅支持 AirPlay 2 的新款电视无法连接。所有模式的声音都来自投屏采集，按电源键手动锁屏仍会断开并恢复音量。"
+            text = "说明：DLNA 设备自身缓冲较大，延迟比 PC 连接高，适合听音乐。AirPlay 同时支持 AirPlay 1（shairport-sync、旧款 AirPort Express 等）与 AirPlay 2（小米 Sound 2 Pro 等新款音箱）；强制苹果认证或要求配对码的设备可能连不上。所有模式的声音都来自投屏采集，按电源键手动锁屏仍会断开并恢复音量。"
             textSize = 14f
             setPadding(0, dp(18), 0, 0)
         })
