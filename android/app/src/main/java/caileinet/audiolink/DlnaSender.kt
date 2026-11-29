@@ -137,7 +137,10 @@ class DlnaSender(
         var written = 0L
         while (running) {
             val chunk = try {
-                audioQueue.pollFirst(5, java.util.concurrent.TimeUnit.MILLISECONDS) ?: silence
+                // 等待真实音频块：采集存在调度抖动（实测最大间隔约 23ms，偶发更高），
+                // 超时太短会在抖动间隙往直播流插静音，渲染器听起来就是卡顿。
+                // 渲染器自身有数秒缓冲，短暂等待不影响播放；只有真正长时间无数据才补静音保活。
+                audioQueue.pollFirst(250, java.util.concurrent.TimeUnit.MILLISECONDS) ?: silence
             } catch (_: InterruptedException) {
                 return
             }
