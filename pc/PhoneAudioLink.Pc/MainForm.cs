@@ -104,10 +104,23 @@ public sealed class MainForm : Form
             MessageBox.Show(this, "端口未变化。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
+        var oldPort = _engine.Port;
+        try
+        {
+            _engine.Restart(port);
+        }
+        catch (Exception ex)
+        {
+            // 新端口绑定失败（如被占用）：恢复原端口监听，避免引擎停在无监听状态
+            try { _engine.Restart(oldPort); } catch { }
+            _numPort.Value = Math.Clamp(oldPort, 1024, 65535);
+            RefreshStatus();
+            MessageBox.Show(this, $"改用端口 {port} 失败：{ex.Message}\n已恢复原端口 {oldPort}。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
         var data = Config.Load();
         data.Port = port;
         Config.Save(data);
-        _engine.Restart(port);
         RefreshStatus();
         MessageBox.Show(this, $"已改用端口 {port} 重新监听。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
@@ -170,7 +183,8 @@ public sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (!_reallyExit)
+        // 仅用户主动关闭时隐藏到托盘；Windows 关机/注销等系统关闭必须放行，否则会阻止系统关机
+        if (!_reallyExit && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
             Hide();

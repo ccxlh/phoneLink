@@ -27,20 +27,21 @@ public sealed class AudioEngine
 
     private uint _sessionId;
     private IPEndPoint? _remote;
-    private DateTime _lastPacket = DateTime.MinValue;
+    private long _lastPacketMs;
     private volatile bool _streaming;
     private long _lastSeq = -1;
     private long _lostPackets;
     private long _audioPackets;
     private long _phoneWallMs;
     private long _clockOffsetMs;
-    private DateTime _lastAudioRecv = DateTime.MinValue;
+    private long _lastAudioRecvMs;
     private long _recvGapOver40;
     private long _recvMaxGapMs;
     private static readonly byte[] Silence = new byte[FrameBytes * MaxGapPackets];
 
     private SmoothPlayer? _player;
     private WasapiOut? _output;
+    private readonly object _outputLock = new();
     private bool _expectedStop;
     private long _rebuildCount;
     private bool _keepAwake;
@@ -48,6 +49,7 @@ public sealed class AudioEngine
     private UdpClient? _udp;
     private JitterBuffer? _buffer;
     private volatile bool _running;
+    private CancellationTokenSource? _cts;
     private string _deviceName = "";
 
     public int Port { get; private set; } = DefaultPort;
@@ -56,7 +58,6 @@ public sealed class AudioEngine
 
     [DllImport("kernel32.dll")]
     private static extern uint SetThreadExecutionState(uint esFlags);
-    private const uint ES_CONTINUOUS = 0x80000000;
     private const uint ES_SYSTEM_REQUIRED = 0x00000001;
     private const uint ES_DISPLAY_REQUIRED = 0x00000002;
 
@@ -78,15 +79,34 @@ public sealed class AudioEngine
             Interlocked.Read(ref _lostPackets),
             _player?.UnderrunBlocks ?? 0,
             _buffer?.OverrunDrops ?? 0,
-            _output?.PlaybackState.ToString() ?? "无输出",
+            PlaybackStateText(),
             Interlocked.Read(ref _rebuildCount),
             _deviceName);
+    }
+
+    private WasapiOut? OutputSnapshot
+    {
+        get { lock (_outputLock) return _output; }
+    }
+
+    /// <summary>读取输出播放状态；输出可能正被重建/释放，吞掉 ObjectDisposedException 避免 UI 崩溃。</summary>
+    private string PlaybackStateText()
+    {
+        lock (_outputLock)
+        {
+            try { return _output?.PlaybackState.ToString() ?? "无输出"; }
+            catch { return "无输出"; }
+        }
     }
 
     public void Start(int port)
     {
         if (_running) return;
+        // 先绑定端口：失败时抛出异常供调用方提示并回滚，不残留 _running/输出资源
+        var udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
         Port = port;
+        _cts = new CancellationTokenSource();
+        var ct = _cts.Token;
         _running = true;
         Log.I("Start", $"PhoneAudioLink PC 接收端 1.0.0 监听 UDP {port}，音频 {SampleRate}Hz/{Channels}ch/{BitsPerSample}bit");
         Log.I("Start", "日志文件：" + Log.FilePath);
@@ -100,12 +120,11 @@ public sealed class AudioEngine
         _player = new SmoothPlayer(_buffer, SampleRate, Channels, 90);
         CreateOutput();
 
-        _udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
-        var udp = _udp;
+        _udp = udp;
         var buffer = _buffer;
-        _ = Task.Run(() => ReceiveLoop(udp, buffer, port));
-        _ = Task.Run(() => HeartbeatLoop(udp));
-        _ = Task.Run(() => MonitorLoop(buffer));
+        _ = Task.Run(() => ReceiveLoop(udp, buffer, port, ct));
+        _ = Task.Run(() => HeartbeatLoop(udp, ct));
+        _ = Task.Run(() => MonitorLoop(buffer, ct));
     }
 
     public void Stop()
@@ -113,16 +132,27 @@ public sealed class AudioEngine
         if (!_running) return;
         _running = false;
         _streaming = false;
-        SyncKeepAwake(false);
+        // 先取消令牌唤醒所有后台循环（含阻塞中的 ReceiveAsync），再释放资源，避免 Restart 时旧循环残留叠加
+        try { _cts?.Cancel(); } catch { }
+        if (_keepAwake)
+        {
+            _keepAwake = false;
+            Log.I("Power", "已停止串流：恢复电脑正常电源策略");
+        }
         try { _udp?.Dispose(); } catch { }
         _udp = null;
-        _expectedStop = true;
-        try { _output?.Dispose(); } catch { }
-        _output = null;
+        lock (_outputLock)
+        {
+            _expectedStop = true;
+            try { _output?.Dispose(); } catch { }
+            _output = null;
+        }
         _player = null;
         _buffer = null;
         _remote = null;
         _sessionId = 0;
+        try { _cts?.Dispose(); } catch { }
+        _cts = null;
     }
 
     public void Restart(int port)
@@ -156,28 +186,12 @@ public sealed class AudioEngine
         _sessionId = 0;
     }
 
-    private void SyncKeepAwake(bool streaming)
-    {
-        if (streaming == _keepAwake) return;
-        _keepAwake = streaming;
-        if (streaming)
-        {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
-            Log.I("Power", "串流中：已阻止电脑休眠与自动锁屏");
-        }
-        else
-        {
-            SetThreadExecutionState(ES_CONTINUOUS);
-            Log.I("Power", "已停止串流：恢复电脑正常电源策略");
-        }
-    }
-
     private void LogDevice()
     {
         try
         {
             using var enumerator = new MMDeviceEnumerator();
-            var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             var mix = device.AudioClient.MixFormat;
             _deviceName = device.FriendlyName;
             Log.I("Out", $"默认输出设备 {device.FriendlyName}，混音格式 {mix.SampleRate}Hz/{mix.Channels}ch/{mix.BitsPerSample}bit");
@@ -193,9 +207,9 @@ public sealed class AudioEngine
     {
         for (var attempt = 1; attempt <= 3; attempt++)
         {
+            var output = new WasapiOut(AudioClientShareMode.Shared, 20);
             try
             {
-                var output = new WasapiOut(AudioClientShareMode.Shared, 20);
                 output.Init(_player!);
                 output.PlaybackStopped += (_, e) =>
                 {
@@ -205,12 +219,13 @@ public sealed class AudioEngine
                         : "输出流被停止");
                 };
                 output.Play();
-                _output = output;
+                lock (_outputLock) { _output = output; }
                 Log.I("Out", $"输出已启动 状态 {output.PlaybackState}");
                 return;
             }
             catch (Exception ex)
             {
+                try { output.Dispose(); } catch { }
                 Log.W("Out", $"输出启动失败（第 {attempt} 次）：{ex.Message}");
                 Thread.Sleep(400);
             }
@@ -221,10 +236,13 @@ public sealed class AudioEngine
     private void RebuildOutput(JitterBuffer buffer)
     {
         Interlocked.Increment(ref _rebuildCount);
-        _expectedStop = true;
-        try { _output?.Dispose(); } catch { }
-        _output = null;
-        _expectedStop = false;
+        lock (_outputLock)
+        {
+            _expectedStop = true;
+            try { _output?.Dispose(); } catch { }
+            _output = null;
+            _expectedStop = false;
+        }
         ResetPipeline(buffer);
         CreateOutput();
     }
@@ -235,22 +253,25 @@ public sealed class AudioEngine
         _player?.Reset();
     }
 
-    private async Task MonitorLoop(JitterBuffer buffer)
+    private async Task MonitorLoop(JitterBuffer buffer, CancellationToken ct)
     {
-        var lastReport = DateTime.Now;
-        var lastOutputRetry = DateTime.Now;
-        while (_running)
+        var lastReport = Environment.TickCount64;
+        var lastOutputRetry = Environment.TickCount64;
+        while (_running && !ct.IsCancellationRequested)
         {
-            await Task.Delay(200);
-            var now = DateTime.Now;
+            try { await Task.Delay(200, ct); }
+            catch (OperationCanceledException) { break; }
+            var now = Environment.TickCount64;
 
-            if (_output == null && (now - lastOutputRetry).TotalSeconds >= 1)
+            var output = OutputSnapshot;
+            if (output == null && now - lastOutputRetry >= 1000)
             {
                 lastOutputRetry = now;
                 CreateOutput();
+                output = OutputSnapshot;
             }
 
-            if (_streaming && (now - _lastPacket).TotalSeconds > 3)
+            if (_streaming && _lastPacketMs != 0 && now - _lastPacketMs > 3000)
             {
                 _streaming = false;
                 ResetPipeline(buffer);
@@ -259,15 +280,36 @@ public sealed class AudioEngine
                 _sessionId = 0;
             }
 
-            if (_streaming && _output != null && _output.PlaybackState != PlaybackState.Playing)
+            if (_streaming && output != null)
             {
-                Log.W("Out", $"输出流未在播放（状态 {_output.PlaybackState}），重建输出");
-                RebuildOutput(buffer);
+                PlaybackState st;
+                try { st = output.PlaybackState; }
+                catch { st = PlaybackState.Stopped; }
+                if (st != PlaybackState.Playing)
+                {
+                    Log.W("Out", $"输出流未在播放（状态 {st}），重建输出");
+                    RebuildOutput(buffer);
+                }
             }
 
-            SyncKeepAwake(_streaming);
+            // 防休眠用无 ES_CONTINUOUS 的周期脉冲：重置系统空闲计时器，不绑定线程池线程，
+            // 停止串流后自然恢复系统电源策略，无需跨线程清理（async 循环每次 await 可能换线程）。
+            if (_streaming)
+            {
+                SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+                if (!_keepAwake)
+                {
+                    _keepAwake = true;
+                    Log.I("Power", "串流中：已阻止电脑休眠与自动锁屏");
+                }
+            }
+            else if (_keepAwake)
+            {
+                _keepAwake = false;
+                Log.I("Power", "已停止串流：恢复电脑正常电源策略");
+            }
 
-            if ((now - lastReport).TotalSeconds >= 2)
+            if (now - lastReport >= 2000)
             {
                 lastReport = now;
                 if (_streaming)
@@ -285,7 +327,7 @@ public sealed class AudioEngine
                         $"变速 {(_player?.Ratio ?? 1.0):F4} 估计 {(_player?.DriftEstimate ?? 1.0):F4} 欠载块 {_player?.UnderrunBlocks ?? 0} 溢出 {buffer.OverrunDrops} " +
                         $"读 {calls}次/2s 每块 {readBytes / Math.Max(1, calls)}B 实用 {realPct:F1}% 补入 {pumpedBytes / 1024.0:F1}KB " +
                         $"间隔>40ms {_recvGapOver40}次 最大间隔 {_recvMaxGapMs}ms " +
-                        $"输出 {_output?.PlaybackState} 重建 {_rebuildCount}");
+                        $"输出 {PlaybackStateText()} 重建 {_rebuildCount}");
                     _recvGapOver40 = 0;
                     _recvMaxGapMs = 0;
                 }
@@ -293,20 +335,24 @@ public sealed class AudioEngine
         }
     }
 
-    private async Task ReceiveLoop(UdpClient udp, JitterBuffer buffer, int port)
+    private async Task ReceiveLoop(UdpClient udp, JitterBuffer buffer, int port, CancellationToken ct)
     {
-        while (_running)
+        while (_running && !ct.IsCancellationRequested)
         {
             UdpReceiveResult result;
             try
             {
-                result = await udp.ReceiveAsync();
+                result = await udp.ReceiveAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
             }
             catch (Exception ex)
             {
-                if (!_running) break;
+                if (!_running || ct.IsCancellationRequested) break;
                 Log.W("Rx", "接收异常：" + ex.Message);
-                await Task.Delay(500);
+                try { await Task.Delay(500, ct); } catch (OperationCanceledException) { break; }
                 continue;
             }
 
@@ -327,7 +373,7 @@ public sealed class AudioEngine
                         var gap = (int)(packet.Seq - _lastSeq - 1);
                         if (gap > 0 && gap <= MaxGapPackets)
                         {
-                            buffer.Write(new byte[gap * FrameBytes]);
+                            buffer.Write(Silence, gap * FrameBytes);
                             _lostPackets += gap;
                             Log.W("Rx", $"丢包 {gap} 个（{gap * 5}ms），已补静音");
                         }
@@ -345,20 +391,20 @@ public sealed class AudioEngine
 
                     _lastSeq = packet.Seq;
                     _audioPackets++;
-                    var recvNow = DateTime.Now;
-                    if (_lastAudioRecv != DateTime.MinValue)
+                    var recvNow = Environment.TickCount64;
+                    if (_lastAudioRecvMs != 0)
                     {
-                        var gapMs = (recvNow - _lastAudioRecv).TotalMilliseconds;
+                        var gapMs = recvNow - _lastAudioRecvMs;
                         if (gapMs > 40) _recvGapOver40++;
-                        if (gapMs > _recvMaxGapMs) _recvMaxGapMs = (long)gapMs;
+                        if (gapMs > _recvMaxGapMs) _recvMaxGapMs = gapMs;
                     }
-                    _lastAudioRecv = recvNow;
-                    _lastPacket = recvNow;
+                    _lastAudioRecvMs = recvNow;
+                    _lastPacketMs = recvNow;
                     buffer.Write(packet.Payload);
                     break;
 
                 case PacketType.KeepAlive:
-                    if (packet.SessionId == _sessionId) _lastPacket = DateTime.Now;
+                    if (packet.SessionId == _sessionId) _lastPacketMs = Environment.TickCount64;
                     break;
 
                 case PacketType.Discover:
@@ -370,6 +416,8 @@ public sealed class AudioEngine
                     {
                         _streaming = false;
                         ResetPipeline(buffer);
+                        _remote = null;
+                        _sessionId = 0;
                         Log.I("Rx", "手机已主动断开");
                     }
                     break;
@@ -404,7 +452,7 @@ public sealed class AudioEngine
             _lastSeq = -1;
             _lostPackets = 0;
             _audioPackets = 0;
-            _lastAudioRecv = DateTime.MinValue;
+            _lastAudioRecvMs = 0;
             _recvGapOver40 = 0;
             _recvMaxGapMs = 0;
 
@@ -422,7 +470,7 @@ public sealed class AudioEngine
         }
 
         _streaming = true;
-        _lastPacket = DateTime.Now;
+        _lastPacketMs = Environment.TickCount64;
 
         var ackText = Environment.MachineName + "," + DateTimeOffset.Now.ToUnixTimeMilliseconds();
         var ack = Protocol.Build(PacketType.HelloAck, 0, NowUs(), packet.SessionId,
@@ -430,11 +478,12 @@ public sealed class AudioEngine
         _ = udp.SendAsync(ack, ack.Length, result.RemoteEndPoint);
     }
 
-    private async Task HeartbeatLoop(UdpClient udp)
+    private async Task HeartbeatLoop(UdpClient udp, CancellationToken ct)
     {
-        while (_running)
+        while (_running && !ct.IsCancellationRequested)
         {
-            await Task.Delay(1000);
+            try { await Task.Delay(1000, ct); }
+            catch (OperationCanceledException) { break; }
             var remote = _remote;
             if (remote == null || !_streaming) continue;
             var keepAlive = Protocol.Build(PacketType.KeepAlive, 0, NowUs(), _sessionId);

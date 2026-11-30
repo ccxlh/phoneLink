@@ -13,7 +13,7 @@
 ### M1 稳定性与可诊断性
 
 - 两端日志：PC 写 exe 同目录 `logs`，手机写私有目录 `files/logs`，每次连接一份，停止不清空。
-- 手机端「分享日志」：唤起系统分享面板。始终先把日志导出成独立副本 files/logs/log-export-*.txt（单文件复制、多文件合并），再清空原始会话日志，分享该副本（自定义 ContentProvider 提供 URI，不引入 androidx）。导出文件不在分享后立即删除——分享目标应用异步读取，立即删会读不到；改为下次分享前与程序启动时统一清理历史导出文件。
+- 手机端「分享日志」：唤起系统分享面板。把会话日志合并导出成独立副本 files/logs/log-export-*.txt（单文件复制、多文件合并），分享该副本（自定义 ContentProvider 提供 URI，仅暴露 logs 子目录，不引入 androidx）。原始会话日志与导出副本都保留——系统分享无法确认目标是否真正读到，提前删除会丢日志；导出副本在下次分享前与程序启动时统一清理超过 5 分钟保护期的历史文件。
 - 音量：静音前同步落盘原值，静音后回读校验；恢复后回读校验，未生效保留记录并重试；进程启动自检、看门狗、解锁补试。
 - 交互：单个按钮随状态变化；IP 输入数字键盘；自动查找电脑（UDP 广播发现，端口随结果下发）。
 - 屏幕：连接成功后持有变暗常亮锁，避免自动锁屏；停止、断线、超时、销毁即释放。
@@ -84,13 +84,13 @@
 已实现：
 
 - DLNA / UPnP AV：SSDP 组播发现 MediaRenderer，拉设备描述取 AVTransport 控制地址；手机起 HTTP 服务输出 WAV 直播流（48k/2ch/16bit），SetAVTransportURI + Play 让设备取流；暂停补静音维持流；停止发 Stop。设备自身缓冲大，延迟高于 PC 连接。
-- AirPlay（RAOP 音频，AirPlay 1）：mDNS 发现 _raop._tcp；RTSP OPTIONS/ANNOUNCE/SETUP/RECORD 建会话；UDP 发 RTP L16/44100/2 明文 PCM（采集侧直接按 44.1kHz 出块，352 帧/包节拍发送）；应答 timing 与重传请求；OPTIONS 保活；停止发 TEARDOWN。仅支持 AirPlay 1 接收端（shairport-sync、旧款 AirPort Express 等），AirPlay 2 设备会拒绝握手。
+- AirPlay（RAOP 音频，AirPlay 1 与 AirPlay 2）：mDNS 发现 _raop._tcp，按 features 标志区分 AirPlay 1/2；AirPlay 1 走 RTSP OPTIONS/ANNOUNCE/SETUP/RECORD 建会话，UDP 发 RTP L16/44100/2 明文 PCM；AirPlay 2 走 SRP 配对 + HKDF 派生会话密钥，音频 ChaCha20-Poly1305 加密、64 位计数 Nonce。采集侧直接按 44.1kHz 出块，352 帧/包节拍发送；应答 timing 与逐包重传；OPTIONS 保活；停止直接关闭套接字。兼容 shairport-sync、旧款 AirPort Express 及部分 AirPlay 2 音箱；强制苹果认证或要求配对码的设备可能连不上。
 - 公共管线：AudioTransport 接口统一 PC/DLNA/AirPlay 三种传输，采集、静音守卫、常亮、看门狗、日志全部复用。
 
 未做与候选：
 
 - Google Cast：需要 Cast Sender SDK 与应用 ID，国内设备支持有限，作为候选而非首发。
-- AirPlay 2（加密 RAOP / HomeKit 配对）与屏幕镜像：成本高，暂不做。
+- 屏幕镜像（AirPlay Mirroring）：成本高，暂不做；本工具只做音频串流。
 - Miracast（Wi-Fi Display）：不可行。属于系统级屏幕投射，第三方应用没有权限主动发起，只能引导用户用系统自带的投屏入口。
 - 蓝牙 A2DP：系统级，应用无法控制编码与码率，不作为音质路线。
 

@@ -41,28 +41,34 @@ public sealed class JitterBuffer
         get { lock (_lock) return _count; }
     }
 
-    public void Write(byte[] data)
+    public void Write(byte[] data) => Write(data, data.Length);
+
+    /// <summary>写入 data 的前 length 个字节。长度向下对齐到整帧，防止畸形包破坏声道/字节对齐。</summary>
+    public void Write(byte[] data, int length)
     {
-        if (data.Length == 0) return;
-        if (data.Length > _ring.Length) return; // 单包超过整个缓冲容量，直接丢弃
+        var validLen = Math.Min(length, data.Length);
+        validLen -= validLen % _bytesPerFrame;
+        if (validLen <= 0) return;
+        if (validLen > _ring.Length) return; // 单包超过整个缓冲容量，直接丢弃
         lock (_lock)
         {
-            TotalWrittenBytes += data.Length;
-            var limit = _ring.Length - data.Length;
+            TotalWrittenBytes += validLen;
+            var limit = _ring.Length - validLen;
             // 超容量时每次丢一半的超出量，避免一次丢掉几十上百毫秒造成明显断裂；
-            // 必须循环到确实腾出空间为止，否则大负载包会把环形缓冲写穿
+            // 必须循环到确实腾出空间为止，否则大负载包会把环形缓冲写穿。
+            // 丢弃量向上对齐到整帧，否则读指针落到样本奇数字节上会导致全流声道/高低字节错位。
             while (_count > limit)
             {
                 var target = Math.Min(BytesPerMs * TargetMs, limit);
                 var excess = _count - target;
-                var drop = Math.Max(excess / 2, _bytesPerFrame);
+                var drop = Math.Max(((excess / 2 + _bytesPerFrame - 1) / _bytesPerFrame) * _bytesPerFrame, _bytesPerFrame);
                 var dropped = Advance(drop);
                 if (dropped <= 0) break;
                 DroppedBytes += dropped;
                 OverrunDrops++;
             }
 
-            var remaining = data.Length;
+            var remaining = validLen;
             var offset = 0;
             while (remaining > 0)
             {
@@ -153,6 +159,10 @@ public sealed class SmoothPlayer : IWaveProvider
 
     private double _ratio = 1.0;
 
+    // Read 在 WASAPI 音频回调线程执行，Reset/ReportGapBlock/TakeDiag 在接收/监控/UI 线程执行，
+    // 共享相位与水位状态必须互斥，避免并发清空/推进导致爆音或索引越界。
+    private readonly object _stateLock = new();
+
     // 水位误差到速率的换算：每超出死区 1 ms 给 0.025% 的速率差，5 ms 内不动
     public double RatioGainPerMs = 0.00025;
     public double ErrorDeadbandMs = 5.0;
@@ -188,14 +198,17 @@ public sealed class SmoothPlayer : IWaveProvider
     /// <summary>取走自上次调用以来的读统计，用于诊断日志</summary>
     public void TakeDiag(out long calls, out long readBytes, out long realOutBytes, out long pumpedBytes)
     {
-        calls = _readCalls;
-        readBytes = _readBytes;
-        realOutBytes = _realOutBytes;
-        pumpedBytes = _pumpedBytes;
-        _readCalls = 0;
-        _readBytes = 0;
-        _realOutBytes = 0;
-        _pumpedBytes = 0;
+        lock (_stateLock)
+        {
+            calls = _readCalls;
+            readBytes = _readBytes;
+            realOutBytes = _realOutBytes;
+            pumpedBytes = _pumpedBytes;
+            _readCalls = 0;
+            _readBytes = 0;
+            _realOutBytes = 0;
+            _pumpedBytes = 0;
+        }
     }
 
     public WaveFormat WaveFormat { get; }
@@ -205,25 +218,28 @@ public sealed class SmoothPlayer : IWaveProvider
     {
         // 切歌、暂停这类几百毫秒的长空档不属于网络抖动，不参与水位估算
         if (maxGapMs > 300) return;
-        LastGapMs = maxGapMs;
-        _gapShort[_gapShortIdx] = maxGapMs;
-        _gapShortIdx = (_gapShortIdx + 1) % _gapShort.Length;
-        if (_gapShortCount < _gapShort.Length) _gapShortCount++;
-        _gapLong[_gapLongIdx] = maxGapMs;
-        _gapLongIdx = (_gapLongIdx + 1) % _gapLong.Length;
-        if (_gapLongCount < _gapLong.Length) _gapLongCount++;
+        lock (_stateLock)
+        {
+            LastGapMs = maxGapMs;
+            _gapShort[_gapShortIdx] = maxGapMs;
+            _gapShortIdx = (_gapShortIdx + 1) % _gapShort.Length;
+            if (_gapShortCount < _gapShort.Length) _gapShortCount++;
+            _gapLong[_gapLongIdx] = maxGapMs;
+            _gapLongIdx = (_gapLongIdx + 1) % _gapLong.Length;
+            if (_gapLongCount < _gapLong.Length) _gapLongCount++;
 
-        var need = ClampTarget(Peak(_gapShort, _gapShortCount));
-        if (need > TargetMs)
-        {
-            // 突发事件：立即抬高，宁可多等一点也不要断音
-            TargetMs = need;
-        }
-        else if (_gapShortCount >= _gapShort.Length)
-        {
-            // 平稳后缓慢回落，每 2 秒最多 5 ms；一分钟内取第三大的空档做下限，偶发一次极值不至于把延迟长期顶高
-            var floor = ClampTarget(PeakN(_gapLong, _gapLongCount, 3));
-            TargetMs = Math.Min(TargetMs, Math.Max(floor, TargetMs - 5));
+            var need = ClampTarget(Peak(_gapShort, _gapShortCount));
+            if (need > TargetMs)
+            {
+                // 突发事件：立即抬高，宁可多等一点也不要断音
+                TargetMs = need;
+            }
+            else if (_gapShortCount >= _gapShort.Length)
+            {
+                // 平稳后缓慢回落，每 2 秒最多 5 ms；一分钟内取第三大的空档做下限，偶发一次极值不至于把延迟长期顶高
+                var floor = ClampTarget(PeakN(_gapLong, _gapLongCount, 3));
+                TargetMs = Math.Min(TargetMs, Math.Max(floor, TargetMs - 5));
+            }
         }
     }
 
@@ -277,144 +293,159 @@ public sealed class SmoothPlayer : IWaveProvider
 
     public void Reset()
     {
-        _buffer.Clear();
-        _readSample = 0;
-        _writeSample = 0;
-        _availSamples = 0;
-        _pos = 0;
-        _primed = false;
-        _slopeEma = 1.0;
-        _slopeInit = false;
-        _outputFrames = 0;
-        _lastWrittenFrames = 0;
-        _lastOutputFrames = 0;
-        _hasLevel = false;
-        _ratio = 1.0;
-        _gapShortCount = 0;
-        _gapLongCount = 0;
-        _gapShortIdx = 0;
-        _gapLongIdx = 0;
-        LastGapMs = 0;
-        TargetMs = MinTargetMs + 15;
-        for (var i = 0; i < _ring.Length; i++) _ring[i] = 0f;
+        lock (_stateLock)
+        {
+            _buffer.Clear();
+            _readSample = 0;
+            _writeSample = 0;
+            _availSamples = 0;
+            _pos = 0;
+            _primed = false;
+            _slopeEma = 1.0;
+            _slopeInit = false;
+            _outputFrames = 0;
+            _lastWrittenFrames = 0;
+            _lastOutputFrames = 0;
+            _hasLevel = false;
+            _ratio = 1.0;
+            _gapShortCount = 0;
+            _gapLongCount = 0;
+            _gapShortIdx = 0;
+            _gapLongIdx = 0;
+            LastGapMs = 0;
+            TargetMs = MinTargetMs + 15;
+            for (var i = 0; i < _ring.Length; i++) _ring[i] = 0f;
+        }
     }
 
     public int Read(byte[] outBuf, int offset, int count)
     {
-        var frames = count / _bytesPerFrame;
-        if (frames <= 0)
+        lock (_stateLock)
         {
-            Array.Clear(outBuf, offset, count);
-            return count;
-        }
-
-        var levelFrames = LevelFrames;
-        var levelMs = levelFrames * 1000.0 / _sampleRate;
-
-        // 以输出帧数为名义时间，统计单位时间实际写入多少帧，即输入速率
-        _outputFrames += frames;
-        if (!_hasLevel)
-        {
-            _lastWrittenFrames = _buffer.TotalWrittenBytes / 4;
-            _lastOutputFrames = _outputFrames;
-            _hasLevel = true;
-        }
-        else if (_outputFrames - _lastOutputFrames >= SlopeWindowFrames)
-        {
-            var written = _buffer.TotalWrittenBytes / 4;
-            var deltaWritten = written - _lastWrittenFrames;
-            var deltaOutput = _outputFrames - _lastOutputFrames;
-            if (deltaOutput > 0)
-            {
-                var slope = Math.Clamp((double)deltaWritten / deltaOutput, 0.99, 1.01);
-                if (!_slopeInit)
-                {
-                    _slopeEma = slope;
-                    _slopeInit = true;
-                }
-                else
-                {
-                    _slopeEma += (slope - _slopeEma) * SlopeSmoothing;
-                }
-            }
-            _lastWrittenFrames = written;
-            _lastOutputFrames = _outputFrames;
-        }
-
-        if (!_primed)
-        {
-            if (levelMs >= TargetMs)
-            {
-                _primed = true;
-                _lastWrittenFrames = _buffer.TotalWrittenBytes / 4;
-                _lastOutputFrames = _outputFrames;
-            }
-            else
+            var frames = count / _bytesPerFrame;
+            if (frames <= 0)
             {
                 Array.Clear(outBuf, offset, count);
                 return count;
             }
+
+            var levelFrames = LevelFrames;
+            var levelMs = levelFrames * 1000.0 / _sampleRate;
+
+            // 以输出帧数为名义时间，统计单位时间实际写入多少帧，即输入速率
+            _outputFrames += frames;
+            if (!_hasLevel)
+            {
+                _lastWrittenFrames = _buffer.TotalWrittenBytes / _bytesPerFrame;
+                _lastOutputFrames = _outputFrames;
+                _hasLevel = true;
+            }
+            else if (_outputFrames - _lastOutputFrames >= SlopeWindowFrames)
+            {
+                var written = _buffer.TotalWrittenBytes / _bytesPerFrame;
+                var deltaWritten = written - _lastWrittenFrames;
+                var deltaOutput = _outputFrames - _lastOutputFrames;
+                if (deltaOutput > 0)
+                {
+                    var slope = Math.Clamp((double)deltaWritten / deltaOutput, 0.99, 1.01);
+                    if (!_slopeInit)
+                    {
+                        _slopeEma = slope;
+                        _slopeInit = true;
+                    }
+                    else
+                    {
+                        _slopeEma += (slope - _slopeEma) * SlopeSmoothing;
+                    }
+                }
+                _lastWrittenFrames = written;
+                _lastOutputFrames = _outputFrames;
+            }
+
+            if (!_primed)
+            {
+                if (levelMs >= TargetMs)
+                {
+                    _primed = true;
+                    _lastWrittenFrames = _buffer.TotalWrittenBytes / _bytesPerFrame;
+                    _lastOutputFrames = _outputFrames;
+                }
+                else
+                {
+                    Array.Clear(outBuf, offset, count);
+                    return count;
+                }
+            }
+
+            // 误差以毫秒计，留死区避免在目标附近来回摆动；实际追赶速度仍由 MaxRatioStep 限幅
+            var errMs = levelMs - TargetMs;
+            var adj = 0.0;
+            if (errMs > ErrorDeadbandMs) adj = Math.Min((errMs - ErrorDeadbandMs) * RatioGainPerMs, MaxDeviation);
+            else if (errMs < -ErrorDeadbandMs) adj = Math.Max((errMs + ErrorDeadbandMs) * RatioGainPerMs, -MaxDeviation);
+            var targetRatio = Math.Clamp(_slopeEma + adj, 1 - MaxDeviation, 1 + MaxDeviation);
+            var step = Math.Clamp(targetRatio - _ratio, -MaxRatioStep, MaxRatioStep);
+            _ratio += step;
+
+            // 溢出裁剪水位与自适应水位保持一致
+            _buffer.TargetMs = TargetMs;
+
+            // 按帧备料：输出 frames 帧约需 frames*ratio 帧输入，再留 4 帧余量
+            Pump((int)(frames * _ratio) * _channels + 4 * _channels);
+
+            // 先把上一块残留的相位推进掉（按整帧消费，保证左右声道始终对齐）
+            var usedFrames = (int)_pos;
+            if (usedFrames > 0)
+            {
+                Consume(usedFrames * _channels);
+                _pos -= usedFrames;
+            }
+
+            // 只输出输入能支撑的部分，绝不越过可取数据的边界推进相位。
+            // _pos 语义为帧索引：每帧对各声道分别插值，杜绝左右声道串音与反相。
+            var availFrames = _availSamples / _channels;
+            var maxOutFrames = (int)Math.Floor((availFrames - 1 - _pos) / _ratio);
+            if (maxOutFrames < 0) maxOutFrames = 0;
+            var realOutFrames = Math.Min(frames, maxOutFrames);
+
+            var dst = offset;
+            for (var f = 0; f < realOutFrames; f++)
+            {
+                var frameIdx = (int)_pos;
+                var frac = (float)(_pos - frameIdx);
+                var baseSample = frameIdx * _channels;
+                for (var ch = 0; ch < _channels; ch++)
+                {
+                    var a = RingAt(baseSample + ch);
+                    var b = RingAt(baseSample + _channels + ch);
+                    var value = a + (b - a) * frac;
+                    var s = (short)Math.Clamp(MathF.Round(value * 32767f), -32768f, 32767f);
+                    outBuf[dst++] = (byte)(s & 0xFF);
+                    outBuf[dst++] = (byte)((s >> 8) & 0xFF);
+                }
+                _pos += _ratio;
+            }
+
+            var consumedFrames = (int)_pos;
+            if (consumedFrames > 0)
+            {
+                Consume(consumedFrames * _channels);
+                _pos -= consumedFrames;
+            }
+
+            if (realOutFrames < frames)
+            {
+                var remainBytes = (frames - realOutFrames) * _bytesPerFrame;
+                Array.Clear(outBuf, dst, remainBytes);
+                UnderrunBlocks++;
+                Underruns += (frames - realOutFrames) * _channels;
+            }
+
+            _readCalls++;
+            _readBytes += count;
+            _realOutBytes += realOutFrames * _bytesPerFrame;
+
+            return count;
         }
-
-        // 误差以毫秒计，留死区避免在目标附近来回摆动；实际追赶速度仍由 MaxRatioStep 限幅
-        var errMs = levelMs - TargetMs;
-        var adj = 0.0;
-        if (errMs > ErrorDeadbandMs) adj = Math.Min((errMs - ErrorDeadbandMs) * RatioGainPerMs, MaxDeviation);
-        else if (errMs < -ErrorDeadbandMs) adj = Math.Max((errMs + ErrorDeadbandMs) * RatioGainPerMs, -MaxDeviation);
-        var targetRatio = Math.Clamp(_slopeEma + adj, 1 - MaxDeviation, 1 + MaxDeviation);
-        var step = Math.Clamp(targetRatio - _ratio, -MaxRatioStep, MaxRatioStep);
-        _ratio += step;
-
-        var outSamples = frames * _channels;
-        Pump((int)(outSamples * _ratio) + 4);
-
-        // 先把上一块残留的相位推进掉
-        var used = (int)_pos;
-        if (used > 0)
-        {
-            Consume(used);
-            _pos -= used;
-        }
-
-        // 只输出输入能支撑的部分，绝不越过可取数据的边界推进相位
-        var maxOut = (int)Math.Floor((_availSamples - 1 - _pos) / _ratio);
-        if (maxOut < 0) maxOut = 0;
-        var realOut = Math.Min(outSamples, maxOut);
-
-        var dst = offset;
-        for (var i = 0; i < realOut; i++)
-        {
-            var idx = (int)_pos;
-            var frac = (float)(_pos - idx);
-            var a = RingAt(idx);
-            var b = RingAt(idx + 1);
-            var value = a + (b - a) * frac;
-            var s = (short)Math.Clamp(value * 32767f, -32768f, 32767f);
-            outBuf[dst++] = (byte)(s & 0xFF);
-            outBuf[dst++] = (byte)((s >> 8) & 0xFF);
-            _pos += _ratio;
-        }
-
-        var consumed = (int)_pos;
-        if (consumed > 0)
-        {
-            Consume(consumed);
-            _pos -= consumed;
-        }
-
-        if (realOut < outSamples)
-        {
-            var remainBytes = (outSamples - realOut) * 2;
-            Array.Clear(outBuf, dst, remainBytes);
-            UnderrunBlocks++;
-            Underruns += outSamples - realOut;
-        }
-
-        _readCalls++;
-        _readBytes += count;
-        _realOutBytes += realOut * 2;
-
-        return count;
     }
 
     private void Pump(int neededSamples)
