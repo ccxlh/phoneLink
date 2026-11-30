@@ -93,6 +93,38 @@ class CaptureService : Service() {
         }
     }
 
+    // 单应用投影时目标应用在前台、本应用在后台，连接瞬间的静音可能被系统拒绝。
+    // 与音量恢复一样采用定时重试：只要还在串流就持续尝试，直到静音真正生效。
+    @Volatile private var muteRetryActive = false
+    private val muteRetryTask = object : Runnable {
+        override fun run() {
+            if (!running || !muteRetryActive) return
+            when (VolumeGuard.mute(this@CaptureService)) {
+                VolumeGuard.MuteResult.MUTED -> {
+                    muteRetryActive = false
+                    muteStatus = "已静音本机"
+                    lastEnforceMs = SystemClock.elapsedRealtime()
+                    startVolumeGuard()
+                    updateNotification("$status，$muteStatus")
+                    Logger.i("Volume", "重试静音成功")
+                }
+                VolumeGuard.MuteResult.ALREADY_SILENT -> {
+                    muteRetryActive = false
+                    muteStatus = "本机原本静音"
+                    updateNotification("$status，$muteStatus")
+                }
+                VolumeGuard.MuteResult.FAILED -> handler.postDelayed(this, 2000)
+            }
+        }
+    }
+
+    private fun startMuteRetry() {
+        if (muteRetryActive) return
+        muteRetryActive = true
+        Logger.i("Volume", "静音被系统拒绝，启动定时重试（每 2 秒）")
+        handler.postDelayed(muteRetryTask, 2000)
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             stopAll("投影被系统停止")
@@ -227,7 +259,8 @@ class CaptureService : Service() {
                             muteStatus = "本机原本静音"
                         }
                         VolumeGuard.MuteResult.FAILED -> {
-                            muteStatus = "静音失败，系统拒绝"
+                            muteStatus = "静音失败，自动重试中"
+                            startMuteRetry()
                         }
                     }
                 } else {
@@ -354,6 +387,8 @@ class CaptureService : Service() {
         Logger.i("Service", "停止：$reason")
 
         handler.removeCallbacks(heartbeatTask)
+        muteRetryActive = false
+        handler.removeCallbacks(muteRetryTask)
         stopVolumeGuard()
 
         // 先恢复音量再做资源清理，缩短全程静音的时间
