@@ -219,7 +219,16 @@ public sealed class AudioEngine
                         : "输出流被停止");
                 };
                 output.Play();
-                lock (_outputLock) { _output = output; }
+                lock (_outputLock)
+                {
+                    // Stop() 可能已在本方法执行期间清空 _output；此时不能再挂上新输出，否则残留活跃 WasapiOut
+                    if (!_running)
+                    {
+                        try { output.Dispose(); } catch { }
+                        return;
+                    }
+                    _output = output;
+                }
                 Log.I("Out", $"输出已启动 状态 {output.PlaybackState}");
                 return;
             }
