@@ -177,7 +177,7 @@ class RaopSender(
             sb.append("User-Agent: PhoneAudioLink/1.0\r\n")
             sessionHeader?.let { sb.append("Session: $it\r\n") }
             for ((k, v) in headers) sb.append("$k: $v\r\n")
-            if (body != null) sb.append("Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n")
+            if (body != null) sb.append("Content-Length: ${body.toByteArray(Charsets.ISO_8859_1).size}\r\n")
             sb.append("\r\n")
             if (body != null) sb.append(body)
             out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
