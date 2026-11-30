@@ -53,6 +53,8 @@ class AirPlay2Sender(
 
     @Volatile private var running = false
     @Volatile private var disposed = false
+    // 握手完成前不接收音频，避免采集线程在握手期间灌满队列造成永久额外延迟
+    @Volatile private var connected = false
 
     // 会话 ID 必须落在 32 位内：部分接收端（如小米）按 uint32 解析 URL 里的会话号，
     // 超长会导致 SETUP 被静默丢弃（owntone 亦用 uint32）。
@@ -72,6 +74,8 @@ class AirPlay2Sender(
     private var rtpSeq = Random.nextInt(0, 65536)
     private val rtpPos = AtomicLong(Random.nextInt().toLong() and 0xFFFFFFFFL)
     private var firstPacket = true
+    // 音频加密 nonce 用独立 64 位单调计数器，避免 16 位 seq 约 8.7 分钟回绕后 nonce 复用
+    private var audioNonce = 0L
 
     private val audioQueue = LinkedBlockingDeque<ByteArray>(128)
     private val queueDrops = AtomicLong()
@@ -121,17 +125,19 @@ class AirPlay2Sender(
             }
             deviceAddress = InetAddress.getByName(host)
             val sock = Socket()
+            rtspSocket = sock // 先赋值再 connect，stop() 才能关闭它中断连接/读取阻塞
             sock.connect(InetSocketAddress(host, port), 4000)
             sock.soTimeout = 10000
-            rtspSocket = sock
             plainIn = BufferedInputStream(sock.getInputStream())
             plainOut = BufferedOutputStream(sock.getOutputStream())
             Logger.i("AP2", "RTSP 已连接 $host:$port")
+            if (!running) return
 
             if (rtsp("OPTIONS").first != 200) {
                 onDisconnected("设备没有响应 OPTIONS")
                 return
             }
+            if (!running) return
 
             // ---- GET /info（部分设备要求先取信息再配对；失败不致命）----
             try {
@@ -210,6 +216,7 @@ class AirPlay2Sender(
             hap = channel
             sharedSecret = shared64.copyOf(32)
             Logger.i("AP2", "transient 配对完成，控制通道已加密")
+            if (!running) return
 
             // ---- 本地 UDP 服务 ----
             audioSocket = DatagramSocket()
@@ -312,6 +319,7 @@ class AirPlay2Sender(
                 return
             }
             Logger.i("AP2", "RECORD 完成")
+            if (!running) return
 
             // ---- SETPEERS（告知对端地址列表，单接收端也需发送）----
             try {
@@ -335,6 +343,9 @@ class AirPlay2Sender(
             }
 
             // ---- 启动各循环 ----
+            // 握手期间采集线程可能已灌入音频，先清空再开放接收，避免起步积压数百毫秒
+            audioQueue.clear()
+            connected = true
             sendSync(true)
             Thread({ controlLoop() }, "dbao-ap2-control").apply { isDaemon = true }.start()
             Thread({ pacedSendLoop() }, "dbao-ap2-pace").apply {
@@ -449,7 +460,7 @@ class AirPlay2Sender(
     // ------------------------------ 音频发送 ------------------------------
 
     override fun sendAudio(pcm: ByteArray, length: Int) {
-        if (!running || disposed) return
+        if (!running || disposed || !connected) return
         val chunk = ByteArray(BLOCK_BYTES)
         System.arraycopy(pcm, 0, chunk, 0, minOf(length, BLOCK_BYTES))
         while (!audioQueue.offerLast(chunk)) {
@@ -466,17 +477,13 @@ class AirPlay2Sender(
         var lastReport = System.nanoTime()
         while (running) {
             nextNs += PERIOD_NS
-            val remain = nextNs - System.nanoTime()
-            if (remain > 1_500_000L) {
-                try {
-                    Thread.sleep((remain - 800_000L) / 1_000_000L)
-                } catch (_: InterruptedException) {
-                    return
-                }
+            // parkNanos 休眠到节拍边界，替代忙等自旋，避免每包空转耗电；抖动由接收端缓冲吸收
+            var remain = nextNs - System.nanoTime()
+            while (remain > 0 && running) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remain)
+                remain = nextNs - System.nanoTime()
             }
-            while (System.nanoTime() < nextNs) {
-                // 自旋校准到节拍边界
-            }
+            if (!running) return
             if (System.nanoTime() - nextNs > 100_000_000L) nextNs = System.nanoTime()
 
             val chunk = audioQueue.pollFirst() ?: silence
@@ -532,14 +539,13 @@ class AirPlay2Sender(
 
     /**
      * AP2 音频加密：RTP 头不加密；载荷 ChaCha20-Poly1305，
-     * nonce = 4 字节 0 + 2 字节小端 seq + 6 字节 0，AAD = 头部的 timestamp+SSRC（8 字节）。
-     * 包尾追加 16 字节 tag 后再追加 nonce 的后 8 字节（与 owntone 一致）。
+     * nonce = 4 字节 0 + 8 字节小端 64 位单调计数器，AAD = 头部的 timestamp+SSRC（8 字节）。
+     * 包尾追加 16 字节 tag 后再追加 nonce 的后 8 字节（与 owntone 一致），接收端读包尾还原 nonce。
+     * 用 64 位计数器而非 16 位 seq，杜绝长时间播放后 nonce 回绕复用。
      */
     private fun encryptPacket(rtp: ByteArray): ByteArray {
         val seq = ((rtp[2].toInt() and 0xFF) shl 8) or (rtp[3].toInt() and 0xFF)
-        val nonce = ByteArray(12)
-        nonce[4] = (seq and 0xFF).toByte()
-        nonce[5] = ((seq shr 8) and 0xFF).toByte()
+        val nonce = HapCrypto.counterNonce(audioNonce++)
         val aad = rtp.copyOfRange(4, 12)
         val enc = HapCrypto.chachaEncrypt(sharedSecret, nonce, aad, rtp.copyOfRange(12, rtp.size))
         val out = ByteArray(12 + enc.size + 8)
@@ -632,27 +638,26 @@ class AirPlay2Sender(
             if (type != 0x54) continue
             val missed = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
             val count = ((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)
-            val resp = ArrayList<Byte>()
-            resp.add(0x80.toByte())
-            resp.add(0xD6.toByte())
-            resp.add(buf[2])
-            resp.add(buf[3])
+            // 每个缺失序号单独封装一个 0xD6 重传报文：4 字节头（含被重传包的 seq）+ 完整原始包。
+            // 不能把多包合并进单个 UDP（会超 65507 上限），也不能改写原包的 seq/长度字段。
+            val toSend = ArrayList<ByteArray>()
             synchronized(historyLock) {
                 for (n in 0 until minOf(count, 64)) {
                     val seq = (missed + n) and 0xFFFF
-                    val original = history[seq] ?: continue
-                    resp.add(original[0])
-                    resp.add(original[1])
-                    val len = original.size - 4
-                    resp.add(((len shr 8) and 0xFF).toByte())
-                    resp.add((len and 0xFF).toByte())
-                    for (i in 4 until original.size) resp.add(original[i])
+                    history[seq]?.let { toSend.add(it) }
                 }
             }
-            val bytes = resp.toByteArray()
-            try {
-                sock.send(DatagramPacket(bytes, bytes.size, pkt.address, pkt.port))
-            } catch (_: Exception) {
+            for (original in toSend) {
+                val resp = ByteArray(4 + original.size)
+                resp[0] = 0x80.toByte()
+                resp[1] = 0xD6.toByte()
+                resp[2] = original[2]
+                resp[3] = original[3]
+                System.arraycopy(original, 0, resp, 4, original.size)
+                try {
+                    sock.send(DatagramPacket(resp, resp.size, pkt.address, pkt.port))
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -706,12 +711,11 @@ class AirPlay2Sender(
         if (disposed) return
         disposed = true
         running = false
+        connected = false
         Logger.i("AP2", "停止推送，丢旧块 ${queueDrops.get()}")
         Thread {
-            try {
-                if (hap != null) rtsp("TEARDOWN")
-            } catch (_: Exception) {
-            }
+            // 直接关闭所有 Socket 唤醒阻塞中的握手/读取线程。
+            // 不再先发 TEARDOWN：握手进行中时它会等待 rtspLock 最长 10 秒，关闭连接同样能让设备停止。
             try { rtspSocket?.close() } catch (_: Exception) {}
             try { eventSocket?.close() } catch (_: Exception) {}
             try { audioSocket?.close() } catch (_: Exception) {}
@@ -765,13 +769,14 @@ class AirPlay2Sender(
                             remaining--
                         }
                         Logger.i("AP2", "事件通道收到消息 头=${headers.replace("\r\n", " | ")} 体长=$contentLength")
-                        // 应答 200，保持通道存活
-                        ch.write("RTSP/1.0 200 OK\r\nServer: PhoneAudioLink/1.0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        // 应答 200 并回显请求的 CSeq，保持通道存活（部分设备校验 CSeq）
+                        val evCseq = Regex("CSeq:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(headers)?.groupValues?.get(1) ?: "0"
+                        ch.write("RTSP/1.0 200 OK\r\nCSeq: $evCseq\r\nServer: PhoneAudioLink/1.0\r\n\r\n".toByteArray(Charsets.US_ASCII))
                     }
                 } catch (e: Exception) {
                     if (!disposed) Logger.w("AP2", "事件通道读取结束：${e.message}")
                 }
-            }, "ap2-events").start()
+            }, "ap2-events").apply { isDaemon = true }.start()
         } catch (e: Exception) {
             Logger.w("AP2", "事件通道连接失败（继续尝试）：${e.message}")
         }

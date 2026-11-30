@@ -52,15 +52,19 @@ class VolumeRecoveryService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // 必须先无条件 startForeground：start() 用 startForegroundService 拉起，
+        // 若未调用 startForeground 就 stopSelf，系统会抛 ForegroundServiceDidNotStartInTimeException 崩溃。
+        val notif = buildNotification("等待解锁恢复音量")
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
         if (!VolumeGuard.isMuted(this)) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
-        startForeground(
-            NOTIF_ID,
-            buildNotification("等待解锁恢复音量"),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        )
         Logger.i("Recovery", "音量恢复服务启动，等待解锁后恢复残留静音")
         startRetry()
         return START_STICKY
@@ -138,10 +142,16 @@ class VolumeRecoveryService : Service() {
 
         fun start(ctx: Context) {
             val intent = Intent(ctx, VolumeRecoveryService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) {
-                ctx.startForegroundService(intent)
-            } else {
-                ctx.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    ctx.startForegroundService(intent)
+                } else {
+                    ctx.startService(intent)
+                }
+            } catch (e: Exception) {
+                // Android 12+ 后台拉起前台服务可能抛 ForegroundServiceStartNotAllowedException，
+                // 失败时依赖 AlarmScheduler 看门狗与 App 解锁广播兜底恢复。
+                Logger.w("Recovery", "拉起恢复服务失败，依赖看门狗与解锁广播兜底：${e.message}")
             }
         }
     }

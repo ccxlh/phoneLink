@@ -6,6 +6,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 import kotlin.random.Random
 
 /**
@@ -181,12 +182,12 @@ class UdpSender(
         var lateNs = 0L
         while (running) {
             nextNs += periodNs
-            val remain = nextNs - System.nanoTime()
-            if (remain > 1_500_000L) {
-                Thread.sleep((remain - 800_000L) / 1_000_000L)
-            }
-            while (System.nanoTime() < nextNs) {
-                // 自旋校准到 5 ms 边界
+            // 用 parkNanos 休眠到节拍边界，替代忙等自旋，避免每包空转烧 CPU/耗电；
+            // 亚毫秒级抖动由 PC 端抖动缓冲吸收。
+            var remain = nextNs - System.nanoTime()
+            while (remain > 0) {
+                LockSupport.parkNanos(remain)
+                remain = nextNs - System.nanoTime()
             }
             val behind = System.nanoTime() - nextNs
             if (behind > 100_000_000L) {

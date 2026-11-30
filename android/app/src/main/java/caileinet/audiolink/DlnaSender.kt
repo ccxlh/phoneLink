@@ -35,6 +35,7 @@ class DlnaSender(
     @Volatile private var running = false
     @Volatile private var disposed = false
     @Volatile private var played = false
+    @Volatile private var playedAtMs = 0L
     @Volatile private var lastClientMs = 0L
     @Volatile private var everHadClient = false
 
@@ -103,6 +104,7 @@ class DlnaSender(
                 val headers = "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: audio/wav\r\n" +
                         "Content-Length: 2147483647\r\n" +
+                        "Accept-Ranges: none\r\n" +
                         "transferMode.dlna.org: Streaming\r\n" +
                         "Cache-Control: no-cache\r\n" +
                         "Connection: close\r\n\r\n"
@@ -113,9 +115,10 @@ class DlnaSender(
                     socket.close()
                     continue
                 }
-                // GET：切换为当前消费端，旧连接关闭
+                // GET：切换为当前消费端，旧连接关闭；清空旧队列避免首段播放陈旧音频
                 synchronized(clientLock) {
                     try { client?.close() } catch (_: Exception) {}
+                    audioQueue.clear()
                     client = socket
                     clientOut = out
                     out.write(wavHeader())
@@ -184,11 +187,14 @@ class DlnaSender(
                 onDisconnected("设备拒绝了音频地址（SetAVTransportURI 失败）")
                 return
             }
+            if (!running) return
             if (!soap("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")) {
                 onDisconnected("设备拒绝了播放指令（Play 失败）")
                 return
             }
+            if (!running) return
             played = true
+            playedAtMs = System.currentTimeMillis()
             Logger.i("Dlna", "设备已接受播放指令")
             onConnected(0L)
         } catch (e: Exception) {
@@ -209,7 +215,8 @@ class DlnaSender(
                 continue
             }
             val now = System.currentTimeMillis()
-            if (!everHadClient && now - startMs > NO_CLIENT_TIMEOUT_MS) {
+            // 取流超时从 Play 成功起算，而非 start()：设备响应 SetAVTransportURI+Play 可能耗时十几秒
+            if (!everHadClient && now - playedAtMs > NO_CLIENT_TIMEOUT_MS) {
                 onDisconnected("设备没有来取音频流，可能不支持 WAV 直播")
                 return
             }

@@ -25,15 +25,22 @@ class LogFileProvider : ContentProvider() {
         val rel = uri.path?.trimStart('/') ?: return null
         if (rel.isEmpty()) return null
         val base = ctx.filesDir.canonicalFile
+        // 只允许分享 logs 子目录（会话日志与导出副本），不暴露 filesDir 下其他私有文件
+        val logsBase = File(base, "logs").canonicalFile
         val target = File(base, rel).canonicalFile
-        if (!target.path.startsWith(base.path + File.separator)) return null
+        if (!target.path.startsWith(logsBase.path + File.separator)) return null
         if (!target.exists() || !target.isFile) return null
         return target
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         val target = resolve(uri) ?: return null
-        return ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY)
+        return try {
+            ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY)
+        } catch (_: java.io.IOException) {
+            // 文件可能刚被清理或不可读，返回 null 让接收方判失败，而非崩溃
+            null
+        }
     }
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? {

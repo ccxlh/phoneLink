@@ -27,6 +27,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class CaptureState { IDLE, CONNECTING, STREAMING, STOPPED }
 
@@ -80,8 +81,9 @@ class CaptureService : Service() {
     private val handler = Handler(Looper.getMainLooper())
 
     @Volatile private var running = false
-    @Volatile private var cleaning = false
+    private val stopGuard = AtomicBoolean(false)
     @Volatile private var lastEnforceMs = 0L
+    private var virtualDisplay: android.hardware.display.VirtualDisplay? = null
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
@@ -152,6 +154,12 @@ class CaptureService : Service() {
             return START_NOT_STICKY
         }
 
+        // 已有会话在运行时收到新启动：先完整停止旧会话（释放采集/投影/锁），避免资源叠加泄漏
+        if (running) {
+            Logger.w("Service", "已有会话在运行，先停止旧会话再启动新会话")
+            stopAll("重新启动")
+        }
+
         Logger.startNewSession(applicationContext)
         val host = intent.getStringExtra(EXTRA_HOST) ?: ""
         val port = intent.getIntExtra(EXTRA_PORT, Protocol.PORT)
@@ -197,7 +205,7 @@ class CaptureService : Service() {
             }
             projection = proj
             proj.registerCallback(projectionCallback, handler)
-            proj.createVirtualDisplay(
+            virtualDisplay = proj.createVirtualDisplay(
                 "dbao-audio", 2, 2, 160,
                 android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 null, null, null
@@ -243,7 +251,9 @@ class CaptureService : Service() {
             Logger.i("Capture", "采集开始 ${sampleRate}Hz/2ch/16bit，最小缓冲 $minBuf，实际 $bufferBytes")
 
             val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
-            val onConnectedCb: (Long) -> Unit = { pcClockMs ->
+            val onConnectedCb: (Long) -> Unit = cb@{ pcClockMs ->
+                // 停止已发起时不再二次静音/改状态，避免与 stopAll 竞态把刚恢复的音量又压回 0
+                if (!running) return@cb
                 clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
                 if (pcClockMs > 0) {
                     Logger.i("Sync", "PC 墙钟 $pcClockMs，手机 ${System.currentTimeMillis()}，差值 ${clockOffsetMs}ms")
@@ -326,7 +336,11 @@ class CaptureService : Service() {
                         if (readErrors == 1 || readErrors % 50 == 0) {
                             Logger.w("Capture", "读取返回 $n（累计 $readErrors 次）")
                         }
-                        Thread.sleep(20)
+                        try {
+                            Thread.sleep(20)
+                        } catch (_: InterruptedException) {
+                            // 停止时 interrupt 唤醒，退出循环
+                        }
                     }
                 }
             }, "dbao-capture").apply { priority = Thread.MAX_PRIORITY }
@@ -380,8 +394,8 @@ class CaptureService : Service() {
     }
 
     private fun stopAll(reason: String) {
-        if (cleaning) return
-        cleaning = true
+        // 原子守卫：主线程与传输线程可能同时触发停止，避免双重释放
+        if (!stopGuard.compareAndSet(false, true)) return
         running = false
 
         Logger.i("Service", "停止：$reason")
@@ -400,11 +414,17 @@ class CaptureService : Service() {
         }
         sender = null
 
+        val ct = captureThread
+        captureThread = null
         try {
-            captureThread?.interrupt()
+            ct?.interrupt()
         } catch (_: Exception) {
         }
-        captureThread = null
+        // 有界等待采集线程退出，再释放 AudioRecord，避免采集线程仍在 read 时 release 崩溃
+        try {
+            ct?.join(500)
+        } catch (_: Exception) {
+        }
 
         val rec = record
         record = null
@@ -413,6 +433,13 @@ class CaptureService : Service() {
                 if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
                 rec.release()
             }
+        } catch (_: Exception) {
+        }
+
+        val vd = virtualDisplay
+        virtualDisplay = null
+        try {
+            vd?.release()
         } catch (_: Exception) {
         }
 
@@ -442,7 +469,7 @@ class CaptureService : Service() {
         }
         stopForegroundCompat()
         stopSelf()
-        cleaning = false
+        stopGuard.set(false)
     }
 
     override fun onDestroy() {
@@ -482,6 +509,9 @@ class CaptureService : Service() {
      * 需要“显示在其他应用上层”权限；未授予时记录提示，不强行弹窗。
      */
     private fun acquireScreenLock() {
+        // stopAll 可能已在本 runnable 入队后执行完，此处必须再判 running，
+        // 否则会在停止后添加常亮悬浮窗且再无人移除（releaseLocks 已先跑完）。
+        if (!running) return
         if (keepAwakeView != null) return
         if (!Settings.canDrawOverlays(this)) {
             Logger.w("Service", "未授予悬浮窗权限，无法防止自动锁屏；请在设置里允许本应用显示在其他应用上层")

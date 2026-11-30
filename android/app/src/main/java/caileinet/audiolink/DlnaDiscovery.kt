@@ -111,13 +111,29 @@ object DlnaDiscovery {
     }
 
     private fun describe(location: String, fallbackIp: String): Device? {
-        val conn = URL(location).openConnection() as HttpURLConnection
+        val url = URL(location)
+        // 只接受 http/https，拒绝 SSDP 应答里可能出现的 file/ftp 等危险协议
+        val proto = url.protocol?.lowercase()
+        if (proto != "http" && proto != "https") return null
+        val conn = url.openConnection() as HttpURLConnection
         conn.connectTimeout = 2000
         conn.readTimeout = 2500
         conn.instanceFollowRedirects = true
         try {
             if (conn.responseCode != 200) return null
-            val xml = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            // 设备描述 XML 限制 256KB，避免恶意/异常设备返回超大 body 耗尽内存
+            val xml = conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                val sb = StringBuilder()
+                val buf = CharArray(8192)
+                var total = 0
+                while (total < 256 * 1024) {
+                    val n = reader.read(buf)
+                    if (n < 0) break
+                    sb.append(buf, 0, n)
+                    total += n
+                }
+                sb.toString()
+            }
             val parsed = parseDescription(xml) ?: return null
             val base = URI(location)
             val control = base.resolve(parsed.controlUrl)

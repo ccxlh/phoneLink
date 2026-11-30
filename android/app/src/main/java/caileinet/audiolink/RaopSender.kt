@@ -35,6 +35,8 @@ class RaopSender(
 
     @Volatile private var running = false
     @Volatile private var disposed = false
+    // 握手完成前不接收音频，避免握手期间灌满队列造成永久额外延迟
+    @Volatile private var connected = false
 
     private val sessionIdNum = Random.nextInt(1, Int.MAX_VALUE).toLong()
     private val ssrc = Random.nextInt()
@@ -78,17 +80,19 @@ class RaopSender(
             }
             deviceAddress = InetAddress.getByName(host)
             val sock = Socket()
+            rtspSocket = sock // 先赋值再 connect，stop() 才能关闭它中断阻塞
             sock.connect(InetSocketAddress(host, port), 3000)
             sock.soTimeout = 5000
-            rtspSocket = sock
             rtspIn = BufferedInputStream(sock.getInputStream())
             rtspOut = BufferedOutputStream(sock.getOutputStream())
             Logger.i("Raop", "RTSP 已连接 $host:$port")
+            if (!running) return
 
             if (rtsp("OPTIONS").first != 200) {
                 onDisconnected("设备没有响应 OPTIONS")
                 return
             }
+            if (!running) return
 
             val sdp = "v=0\r\n" +
                     "o=iTunes $sessionIdNum 0 IN IP4 $localIp\r\n" +
@@ -97,7 +101,7 @@ class RaopSender(
                     "t=0 0\r\n" +
                     "m=audio 0 RTP/AVP 96\r\n" +
                     "a=rtpmap:96 L16/$SAMPLE_RATE/2\r\n" +
-                    "a=fmtp:96 352 0 14 40 10 14 2 255 0 0 $SAMPLE_RATE\r\n"
+                    "a=fmtp:96 352 0 16 40 10 14 2 255 0 0 $SAMPLE_RATE\r\n"
             val announce = rtsp(
                 "ANNOUNCE",
                 mapOf("Content-Type" to "application/sdp"),
@@ -136,7 +140,11 @@ class RaopSender(
                 onDisconnected("设备拒绝了开始播放（RECORD 失败）")
                 return
             }
+            if (!running) return
 
+            // 握手期间采集线程可能已灌入音频，先清空再开放接收，避免起步积压
+            audioQueue.clear()
+            connected = true
             Thread({ timingLoop() }, "dbao-raop-timing").apply { isDaemon = true }.start()
             Thread({ controlLoop() }, "dbao-raop-control").apply { isDaemon = true }.start()
             Thread({ pacedSendLoop() }, "dbao-raop-pace").apply {
@@ -222,7 +230,7 @@ class RaopSender(
 
     /** 采集线程调用：只入队，满了丢最旧 */
     override fun sendAudio(pcm: ByteArray, length: Int) {
-        if (!running || disposed) return
+        if (!running || disposed || !connected) return
         val chunk = ByteArray(BLOCK_BYTES)
         System.arraycopy(pcm, 0, chunk, 0, minOf(length, BLOCK_BYTES))
         while (!audioQueue.offerLast(chunk)) {
@@ -239,17 +247,13 @@ class RaopSender(
         var lastReport = System.nanoTime()
         while (running) {
             nextNs += PERIOD_NS
-            val remain = nextNs - System.nanoTime()
-            if (remain > 1_500_000L) {
-                try {
-                    Thread.sleep((remain - 800_000L) / 1_000_000L)
-                } catch (_: InterruptedException) {
-                    return
-                }
+            // parkNanos 休眠到节拍边界，替代忙等自旋，避免每包空转耗电；抖动由接收端缓冲吸收
+            var remain = nextNs - System.nanoTime()
+            while (remain > 0 && running) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remain)
+                remain = nextNs - System.nanoTime()
             }
-            while (System.nanoTime() < nextNs) {
-                // 自旋校准到节拍边界
-            }
+            if (!running) return
             if (System.nanoTime() - nextNs > 100_000_000L) nextNs = System.nanoTime()
 
             val chunk = audioQueue.pollFirst() ?: silence
@@ -351,27 +355,26 @@ class RaopSender(
             if (type != 0x54) continue // 重传请求
             val missed = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
             val count = ((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)
-            val resp = ArrayList<Byte>()
-            resp.add(0x80.toByte())
-            resp.add(0xD6.toByte())
-            resp.add(buf[2])
-            resp.add(buf[3])
+            // 每个缺失序号单独发一个 0xD6 重传报文：4 字节头（含被重传包 seq）+ 完整原始 RTP 包。
+            // 合并多包会超 UDP 上限，改写原包 seq/长度会让接收端无法识别。
+            val toSend = ArrayList<ByteArray>()
             synchronized(historyLock) {
                 for (n in 0 until minOf(count, 64)) {
                     val seq = (missed + n) and 0xFFFF
-                    val original = history[seq] ?: continue
-                    resp.add(original[0])
-                    resp.add(original[1])
-                    val len = original.size - 4
-                    resp.add(((len shr 8) and 0xFF).toByte())
-                    resp.add((len and 0xFF).toByte())
-                    for (i in 4 until original.size) resp.add(original[i])
+                    history[seq]?.let { toSend.add(it) }
                 }
             }
-            val bytes = resp.toByteArray()
-            try {
-                sock.send(DatagramPacket(bytes, bytes.size, pkt.address, pkt.port))
-            } catch (_: Exception) {
+            for (original in toSend) {
+                val resp = ByteArray(4 + original.size)
+                resp[0] = 0x80.toByte()
+                resp[1] = 0xD6.toByte()
+                resp[2] = original[2]
+                resp[3] = original[3]
+                System.arraycopy(original, 0, resp, 4, original.size)
+                try {
+                    sock.send(DatagramPacket(resp, resp.size, pkt.address, pkt.port))
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -410,12 +413,10 @@ class RaopSender(
         if (disposed) return
         disposed = true
         running = false
+        connected = false
         Logger.i("Raop", "停止推送，丢旧块 ${queueDrops.get()}")
         Thread {
-            try {
-                if (sessionHeader != null) rtsp("TEARDOWN")
-            } catch (_: Exception) {
-            }
+            // 直接关闭 Socket 唤醒阻塞中的握手/读取线程，避免 TEARDOWN 等待 rtspLock 数秒
             try { rtspSocket?.close() } catch (_: Exception) {}
             try { audioSocket?.close() } catch (_: Exception) {}
             try { controlSocket?.close() } catch (_: Exception) {}

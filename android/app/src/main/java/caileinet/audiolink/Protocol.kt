@@ -56,7 +56,7 @@ object Protocol {
         val type = buf.get()
         val seq = buf.int
         val ts = buf.long
-        val len = buf.short.toInt()
+        val len = buf.short.toInt() and 0xFFFF
         val session = buf.int
         if (len < 0 || HEADER_SIZE + len > data.size) return null
         val payload = if (len == 0) ByteArray(0) else data.copyOfRange(HEADER_SIZE, HEADER_SIZE + len)

@@ -21,6 +21,13 @@ class WatchdogReceiver : BroadcastReceiver() {
         val last = VolumeGuard.lastAlive(context)
         val now = System.currentTimeMillis()
         if (now - last > 12_000) {
+            if (VolumeGuard.isKeyguardLocked(context)) {
+                // 锁屏时系统拒绝后台改音量，restore 必然失败；交给恢复服务监听解锁，
+                // 看门狗放宽到 60s 兜底，避免每 15s 唤醒 CPU 空转。
+                VolumeRecoveryService.start(context)
+                if (VolumeGuard.isMuted(context)) AlarmScheduler.schedule(context, 60_000)
+                return
+            }
             Logger.w("Watchdog", "服务已不在运行（上次心跳 ${now - last}ms 前），恢复音量")
             VolumeGuard.restore(context, "看门狗")
         }

@@ -78,25 +78,34 @@ object VolumeGuard {
         val locked = isKeyguardLocked(ctx)
         return try {
             val original = p.getInt(KEY_ORIGINAL, 0)
-            val max = p.getInt(KEY_MAX, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            val savedMax = p.getInt(KEY_MAX, 0)
+            val currentMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             if (current != 0) {
                 Logger.w("Volume", "恢复跳过：当前已是 $current，判定用户手动改过，清除标记。原因 $reason")
                 clearFlag(ctx)
                 return -1
             }
-            if (original !in 1..max) {
-                Logger.w("Volume", "恢复跳过：记录的原值 $original 不合法（上限 $max），保留标记。原因 $reason")
+            if (original <= 0) {
+                Logger.w("Volume", "恢复跳过：记录的原值 $original 不合法，清除标记。原因 $reason")
+                clearFlag(ctx)
                 return -1
             }
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
+            // 切换输出设备后最大音量可能变小（如外放 160 级→耳机 15 级），按比例折算并夹紧，
+            // 避免原值大于新上限时永久卡在恢复重试里。
+            val target = if (savedMax > 0) {
+                (original.toLong() * currentMax / savedMax).toInt().coerceIn(1, currentMax)
+            } else {
+                original.coerceIn(1, currentMax)
+            }
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
             val readback = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            if (readback == original) {
-                Logger.i("Volume", "恢复成功：设置 $original/$max，回读 $readback，锁屏中=$locked。原因 $reason")
+            if (readback == target) {
+                Logger.i("Volume", "恢复成功：设置 $target/$currentMax（原值 $original/$savedMax），回读 $readback，锁屏中=$locked。原因 $reason")
                 clearFlag(ctx)
                 readback
             } else {
-                Logger.w("Volume", "恢复未生效：想设 $original/$max，回读 $readback，锁屏中=$locked，保留标记等下次重试。原因 $reason")
+                Logger.w("Volume", "恢复未生效：想设 $target/$currentMax，回读 $readback，锁屏中=$locked，保留标记等下次重试。原因 $reason")
                 -1
             }
         } catch (e: Exception) {

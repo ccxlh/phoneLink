@@ -34,6 +34,13 @@ class MainActivity : Activity() {
     private const val KEY_PORT = "port"
         private const val KEY_MUTE = "mute_on_connect"
     private const val KEY_KEEP_AWAKE = "keep_awake"
+        private const val KEY_PENDING_ACTIVE = "pending_active"
+        private const val KEY_PENDING_MODE = "pending_mode"
+        private const val KEY_PENDING_NAME = "pending_name"
+        private const val KEY_PENDING_HOST = "pending_host"
+        private const val KEY_PENDING_PORT = "pending_port"
+        private const val KEY_PENDING_CONTROL = "pending_control"
+        private const val KEY_PENDING_AP2 = "pending_ap2"
         private const val REQ_PERM = 1001
         private const val REQ_PROJECTION = 1002
         private val IP_PATTERN = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
@@ -244,6 +251,9 @@ class MainActivity : Activity() {
             text = "连接成功后静音本机"
             textSize = 16f
             isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_MUTE, true)
+            setOnCheckedChangeListener { _, checked ->
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_MUTE, checked).apply()
+            }
         }
         root.addView(muteCheck)
 
@@ -251,6 +261,9 @@ class MainActivity : Activity() {
             text = "串流期间保持屏幕常亮（避免自动锁屏断开）"
             textSize = 16f
             isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_KEEP_AWAKE, true)
+            setOnCheckedChangeListener { _, checked ->
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_KEEP_AWAKE, checked).apply()
+            }
         }
         root.addView(wakeCheck)
 
@@ -474,6 +487,8 @@ class MainActivity : Activity() {
                 emptyList()
             }
             handler.post {
+                // 扫描期间页面可能已销毁/旋转，此时弹窗会 BadTokenException 崩溃
+                if (isFinishing || isDestroyed) return@post
                 dlnaButton.isEnabled = true
                 airplayButton.isEnabled = true
                 when {
@@ -503,6 +518,16 @@ class MainActivity : Activity() {
 
     private fun connectGeneric(target: GenericTarget) {
         pendingGeneric = target
+        // 持久化待连接目标：授权弹窗期间旋转/进程重建后仍能恢复，避免误当 PC 连接
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putBoolean(KEY_PENDING_ACTIVE, true)
+            .putString(KEY_PENDING_MODE, target.mode)
+            .putString(KEY_PENDING_NAME, target.name)
+            .putString(KEY_PENDING_HOST, target.host)
+            .putInt(KEY_PENDING_PORT, target.port)
+            .putString(KEY_PENDING_CONTROL, target.control)
+            .putBoolean(KEY_PENDING_AP2, target.ap2)
+            .apply()
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
             @Suppress("DEPRECATION")
@@ -516,6 +541,7 @@ class MainActivity : Activity() {
 
     private fun requestProjection() {
         pendingGeneric = null
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_PENDING_ACTIVE, false).apply()
         val ip = ipView.text.toString().trim()
         if (!IP_PATTERN.matches(ip)) {
             showTip("请输入正确的电脑 IP 地址，格式如 192.168.1.100")
@@ -544,14 +570,30 @@ class MainActivity : Activity() {
         if (requestCode != REQ_PROJECTION) return
         if (resultCode != RESULT_OK || data == null) {
             pendingGeneric = null
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_PENDING_ACTIVE, false).apply()
             announce("未获得投屏授权，已取消")
             Logger.w("Activity", "用户取消了投屏授权")
             return
+        }
+        // 旋转/进程重建会丢失内存里的 pendingGeneric，从持久化恢复，避免误走 PC 连接
+        if (pendingGeneric == null) {
+            val p = getSharedPreferences(PREFS, MODE_PRIVATE)
+            if (p.getBoolean(KEY_PENDING_ACTIVE, false)) {
+                pendingGeneric = GenericTarget(
+                    mode = p.getString(KEY_PENDING_MODE, CaptureService.MODE_PC) ?: CaptureService.MODE_PC,
+                    name = p.getString(KEY_PENDING_NAME, "").orEmpty(),
+                    host = p.getString(KEY_PENDING_HOST, "").orEmpty(),
+                    port = p.getInt(KEY_PENDING_PORT, Protocol.PORT),
+                    control = p.getString(KEY_PENDING_CONTROL, "").orEmpty(),
+                    ap2 = p.getBoolean(KEY_PENDING_AP2, false),
+                )
+            }
         }
         val pending = pendingGeneric
         if (pending != null) {
             pendingGeneric = null
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            prefs.edit().putBoolean(KEY_PENDING_ACTIVE, false).apply()
             val intent = Intent(this, CaptureService::class.java).apply {
                 putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(CaptureService.EXTRA_RESULT_DATA, data)
@@ -588,39 +630,46 @@ class MainActivity : Activity() {
     }
 
     private fun shareLogsAndClear() {
-        // 先清理超过保护期的历史导出文件；保护期内的可能仍被上次的分享目标读取，不能删。
-        Logger.cleanupOldExports(this)
-        val export = Logger.prepareShareFile(this)
-        if (export == null) {
-            announce("暂无可分享的日志")
-            showTip("应用私有目录里还没有日志。连接过一次之后才会有。")
-            return
-        }
-        val rel = export.relativeTo(filesDir).path.replace('\\', '/')
-        val uri = Uri.parse("content://caileinet.audiolink.logfiles/$rel")
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "PhoneAudioLink 日志")
-            // 聊天类应用收 text/plain 时只读 EXTRA_TEXT，不读文件流；
-            // 内容不大时把全文一并带上，文件类应用仍走 EXTRA_STREAM。
-            // 超过 10 万字符不带，避免超出 Binder 事务上限导致分享整体失败。
-            val text = try { export.readText() } catch (_: Exception) { "" }
-            if (text.isNotEmpty() && text.length <= 100_000) {
-                putExtra(Intent.EXTRA_TEXT, text)
+        // 日志合并/读取可能达数 MB，放后台线程，避免主线程 IO 触发 ANR
+        announce("正在准备日志…")
+        Thread {
+            // 先清理超过保护期的历史导出文件；保护期内的可能仍被上次的分享目标读取，不能删。
+            Logger.cleanupOldExports(this)
+            val export = Logger.prepareShareFile(this)
+            val text = if (export != null) try { export.readText() } catch (_: Exception) { "" } else ""
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (export == null) {
+                    announce("暂无可分享的日志")
+                    showTip("应用私有目录里还没有日志。连接过一次之后才会有。")
+                    return@post
+                }
+                val rel = export.relativeTo(filesDir).path.replace('\\', '/')
+                val uri = Uri.parse("content://caileinet.audiolink.logfiles/$rel")
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "PhoneAudioLink 日志")
+                    // 聊天类应用收 text/plain 时只读 EXTRA_TEXT，不读文件流；
+                    // 内容不大时把全文一并带上，文件类应用仍走 EXTRA_STREAM。
+                    // 超过 10 万字符不带，避免超出 Binder 事务上限导致分享整体失败。
+                    if (text.isNotEmpty() && text.length <= 100_000) {
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    clipData = ClipData.newRawUri("PhoneAudioLink 日志", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                try {
+                    startActivity(Intent.createChooser(intent, "分享日志"))
+                } catch (e: Exception) {
+                    Logger.e("Activity", "唤起系统分享失败", e)
+                    showTip("唤起系统分享失败，日志保留在 files/logs。")
+                    return@post
+                }
+                // 原始日志与导出副本都保留：系统分享无法确认目标是否读到，提前删除会丢日志。
+                announce("已唤起系统分享，本地日志保留。导出副本超过 5 分钟后自动清理")
             }
-            clipData = ClipData.newRawUri("PhoneAudioLink 日志", uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        try {
-            startActivity(Intent.createChooser(intent, "分享日志"))
-        } catch (e: Exception) {
-            Logger.e("Activity", "唤起系统分享失败", e)
-            showTip("唤起系统分享失败，日志保留在 files/logs。")
-            return
-        }
-        // 原始日志与导出副本都保留：系统分享无法确认目标是否读到，提前删除会丢日志。
-        announce("已唤起系统分享，本地日志保留。导出副本超过 5 分钟后自动清理")
+        }.start()
     }
 
     private fun isIgnoringBattery(): Boolean = try {

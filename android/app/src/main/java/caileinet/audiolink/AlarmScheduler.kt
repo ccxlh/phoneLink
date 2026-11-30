@@ -18,11 +18,11 @@ object AlarmScheduler {
         return PendingIntent.getBroadcast(ctx, REQUEST_CODE, intent, flags)
     }
 
-    fun schedule(ctx: Context) {
+    fun schedule(ctx: Context, intervalMs: Long = 15_000) {
         try {
             val am = ctx.getSystemService(AlarmManager::class.java)
             val pi = pendingIntent(ctx)
-            val triggerAt = System.currentTimeMillis() + 15_000
+            val triggerAt = System.currentTimeMillis() + intervalMs
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
         } catch (_: Exception) {
         }

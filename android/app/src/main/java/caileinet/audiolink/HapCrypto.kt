@@ -28,6 +28,7 @@ object HapCrypto {
 
     /** RFC 5869 HKDF-SHA512，输出不超过 64 字节 */
     fun hkdf(salt: String, ikm: ByteArray, info: String, len: Int = 32): ByteArray {
+        require(len in 1..64) { "HKDF-SHA512 单块输出长度须在 1..64，收到 $len" }
         val mac = Mac.getInstance("HmacSHA512")
         mac.init(SecretKeySpec(salt.toByteArray(Charsets.US_ASCII), "HmacSHA512"))
         val prk = mac.doFinal(ikm)
@@ -179,7 +180,8 @@ object HapCrypto {
 
         fun processChallenge(salt: ByteArray, bytesB: ByteArray): ByteArray {
             val b = BigInteger(1, bytesB)
-            require(b.signum() != 0) { "SRP 服务器公钥为 0" }
+            // SRP 要求 B mod n != 0（B 为 n 的倍数同样非法），仅判 B!=0 不够
+            require(b.mod(n).signum() != 0) { "SRP 服务器公钥模 n 为 0" }
             val kNum = BigInteger(1, sha512(pad(n, nLen), pad(g, nLen)))
             val u = BigInteger(1, sha512(pad(pubA, nLen), pad(b, nLen)))
             require(u.signum() != 0) { "SRP u 为 0" }

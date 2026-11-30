@@ -20,15 +20,18 @@ object RaopDiscovery {
     data class Device(val name: String, val host: String, val port: Int, val ap2: Boolean = false)
 
     /**
-     * 从 TXT 的 ft（features，64 位，格式「高32位,低32位」十六进制）判断 AirPlay 2：
+     * 从 TXT 的 ft（features，64 位，格式「低32位,高32位」十六进制）判断 AirPlay 2：
      * 位 38/43/46/48 任一置位即支持 HomeKit/CoreUtils 配对加密（与 owntone 判定一致）。
+     * 注意 parts[0] 是低 32 位、parts[1] 是高 32 位（已用 /info 的 features 整数交叉验证）。
      */
     private fun isAp2(attrs: Map<String, ByteArray>): Boolean {
         val ft = attrs["ft"]?.toString(Charsets.US_ASCII) ?: return false
         return try {
             fun hex(s: String): Long = s.trim().removePrefix("0x").removePrefix("0X").toLong(16)
             val parts = ft.split(",")
-            val features = if (parts.size >= 2) (hex(parts[0]) shl 32) or hex(parts[1]) else hex(parts[0])
+            val low = hex(parts[0]) and 0xFFFFFFFFL
+            val high = if (parts.size >= 2) hex(parts[1]) and 0xFFFFFFFFL else 0L
+            val features = (high shl 32) or low
             val mask = (1L shl 38) or (1L shl 43) or (1L shl 46) or (1L shl 48)
             (features and mask) != 0L
         } catch (e: Exception) {
@@ -61,7 +64,10 @@ object RaopDiscovery {
                 override fun onServiceFound(info: NsdServiceInfo) {
                     val cb = object : NsdManager.ServiceInfoCallback {
                         override fun onServiceUpdated(resolved: NsdServiceInfo) {
-                            addDevice(resolved, resolved.hostAddresses.firstOrNull()?.hostAddress)
+                            // 双栈局域网优先 IPv4，避免拿到 fe80:: 链路本地 IPv6 导致连接失败
+                            val addr = resolved.hostAddresses.firstOrNull { it is java.net.Inet4Address }
+                                ?: resolved.hostAddresses.firstOrNull()
+                            addDevice(resolved, addr?.hostAddress)
                         }
 
                         override fun onServiceLost() {}
