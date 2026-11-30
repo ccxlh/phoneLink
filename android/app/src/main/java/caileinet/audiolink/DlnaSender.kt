@@ -193,13 +193,18 @@ class DlnaSender(
                 return
             }
             if (!running) return
-            played = true
+            // 先写时间戳再置 played：看门狗先读 played 后读 playedAtMs，
+            // 反序会让看门狗瞬间看到 played=true 且 playedAtMs=0 而误判超时
             playedAtMs = System.currentTimeMillis()
+            played = true
             Logger.i("Dlna", "设备已接受播放指令")
             onConnected(0L)
         } catch (e: Exception) {
-            Logger.e("Dlna", "控制流程失败", e)
-            onDisconnected("连接设备失败：" + (e.message ?: ""))
+            // 主动取消（stop 关闭套接字）引发的异常不算错误，不回调断线
+            if (running) {
+                Logger.e("Dlna", "控制流程失败", e)
+                onDisconnected("连接设备失败：" + (e.message ?: ""))
+            }
         }
     }
 

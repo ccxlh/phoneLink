@@ -380,6 +380,8 @@ class MainActivity : Activity() {
                 emptyList()
             }
             handler.post {
+                // 扫描期间页面可能已销毁/旋转，此时弹窗会 BadTokenException 崩溃
+                if (isFinishing || isDestroyed) return@post
                 findButton.isEnabled = true
                 findButton.requestFocus()
                 when {
@@ -534,6 +536,7 @@ class MainActivity : Activity() {
             startActivityForResult(manager.createScreenCaptureIntent(), REQ_PROJECTION)
         } catch (e: Exception) {
             pendingGeneric = null
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_PENDING_ACTIVE, false).apply()
             Logger.e("Activity", "打开授权弹窗失败", e)
             showTip("无法打开授权弹窗：" + (e.message ?: ""))
         }
@@ -636,7 +639,8 @@ class MainActivity : Activity() {
             // 先清理超过保护期的历史导出文件；保护期内的可能仍被上次的分享目标读取，不能删。
             Logger.cleanupOldExports(this)
             val export = Logger.prepareShareFile(this)
-            val text = if (export != null) try { export.readText() } catch (_: Exception) { "" } else ""
+            // 超过 300KB 的导出不读进内存（EXTRA_TEXT 上限 10 万字符，读了也用不上）
+            val text = if (export != null && export.length() <= 300_000) try { export.readText() } catch (_: Exception) { "" } else ""
             handler.post {
                 if (isFinishing || isDestroyed) return@post
                 if (export == null) {

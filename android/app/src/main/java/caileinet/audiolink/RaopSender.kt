@@ -48,16 +48,17 @@ class RaopSender(
     private val queueDrops = AtomicLong()
     private val silence = ByteArray(BLOCK_BYTES)
 
-    private var rtspSocket: Socket? = null
+    // 握手线程赋值、stop() 线程读取，@Volatile 保证 ARM64 弱内存模型下可见，避免漏关 Socket
+    @Volatile private var rtspSocket: Socket? = null
     private var rtspIn: BufferedInputStream? = null
     private var rtspOut: BufferedOutputStream? = null
     private val rtspLock = Any()
     private var cSeq = 0
     private var sessionHeader: String? = null
 
-    private var audioSocket: DatagramSocket? = null
-    private var controlSocket: DatagramSocket? = null
-    private var timingSocket: DatagramSocket? = null
+    @Volatile private var audioSocket: DatagramSocket? = null
+    @Volatile private var controlSocket: DatagramSocket? = null
+    @Volatile private var timingSocket: DatagramSocket? = null
     private var serverAudioPort = 0
     private var deviceAddress: InetAddress? = null
 
@@ -156,8 +157,11 @@ class RaopSender(
             Logger.i("Raop", "会话已建立，开始推送")
             onConnected(0L)
         } catch (e: Exception) {
-            Logger.e("Raop", "握手失败", e)
-            onDisconnected("连接 AirPlay 设备失败：" + (e.message ?: ""))
+            // 主动取消（stop 关闭 Socket）引发的异常不算错误，不回调断线
+            if (running) {
+                Logger.e("Raop", "握手失败", e)
+                onDisconnected("连接 AirPlay 设备失败：" + (e.message ?: ""))
+            }
         }
     }
 

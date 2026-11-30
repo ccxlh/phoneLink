@@ -81,10 +81,11 @@ class AirPlay2Sender(
     private val queueDrops = AtomicLong()
     private val silence = ByteArray(BLOCK_BYTES)
 
-    private var rtspSocket: Socket? = null
+    // 握手线程赋值、stop() 线程读取，@Volatile 保证 ARM64 弱内存模型下可见，避免漏关 Socket
+    @Volatile private var rtspSocket: Socket? = null
     private var plainIn: BufferedInputStream? = null
     private var plainOut: BufferedOutputStream? = null
-    private var hap: HapChannel? = null
+    @Volatile private var hap: HapChannel? = null
     private val rtspLock = Any()
     private var cSeq = 0
     private var localIp = "0.0.0.0"
@@ -92,16 +93,16 @@ class AirPlay2Sender(
     /** pair-verify 后的 X25519 共享密钥（32 字节），同时用于音频加密 */
     private var sharedSecret = ByteArray(32)
 
-    private var audioSocket: DatagramSocket? = null
-    private var controlSocket: DatagramSocket? = null
-    private var timingSocket: DatagramSocket? = null
+    @Volatile private var audioSocket: DatagramSocket? = null
+    @Volatile private var controlSocket: DatagramSocket? = null
+    @Volatile private var timingSocket: DatagramSocket? = null
     private var serverDataPort = 0
     private var serverControlPort = 0
     private var deviceAddress: InetAddress? = null
     // 会话 SETUP 应答里设备指定的事件端口与计时端口
     private var deviceTimingPort = 0
     @Volatile private var timingOffset = 0L
-    private var eventSocket: Socket? = null
+    @Volatile private var eventSocket: Socket? = null
     private var eventChannel: HapChannel? = null
 
     private val historyLock = Any()
@@ -343,6 +344,8 @@ class AirPlay2Sender(
             }
 
             // ---- 启动各循环 ----
+            // 握手期间可能已被 stop()，开放接收前再检一次，避免停止后仍启动推流
+            if (!running) return
             // 握手期间采集线程可能已灌入音频，先清空再开放接收，避免起步积压数百毫秒
             audioQueue.clear()
             connected = true
@@ -358,8 +361,11 @@ class AirPlay2Sender(
             Logger.i("AP2", "会话已建立，开始推送")
             onConnected(0L)
         } catch (e: Exception) {
-            Logger.e("AP2", "握手失败", e)
-            onDisconnected("连接 AirPlay 2 设备失败：" + (e.message ?: ""))
+            // 主动取消（stop 关闭 Socket）引发的异常不算错误，不回调断线
+            if (running) {
+                Logger.e("AP2", "握手失败", e)
+                onDisconnected("连接 AirPlay 2 设备失败：" + (e.message ?: ""))
+            }
         }
     }
 
@@ -732,15 +738,15 @@ class AirPlay2Sender(
      * 该通道必须在会话 SETUP 后、流 SETUP 前建立，设备才会继续应答。
      */
     private fun openEventChannel(port: Int, shared64: ByteArray) {
+        val sock = Socket()
+        eventSocket = sock // 先赋值再 connect，stop() 才能关闭它中断连接阻塞
         try {
-            val sock = Socket()
             sock.connect(InetSocketAddress(host, port), 4000)
             sock.tcpNoDelay = true
             sock.soTimeout = 0
             val ch = HapChannel(sock.getInputStream(), sock.getOutputStream())
             // 客户端在 Events 通道：加密用 Read 密钥、解密用 Write 密钥（与控制通道相反）
             ch.rekey(shared64, "Events-Salt", "Events-Read-Encryption-Key", "Events-Write-Encryption-Key")
-            eventSocket = sock
             eventChannel = ch
             Logger.i("AP2", "事件通道已连接 $host:$port")
             Thread({
@@ -778,7 +784,8 @@ class AirPlay2Sender(
                 }
             }, "ap2-events").apply { isDaemon = true }.start()
         } catch (e: Exception) {
-            Logger.w("AP2", "事件通道连接失败（继续尝试）：${e.message}")
+            try { sock.close() } catch (_: Exception) {}
+            if (running) Logger.w("AP2", "事件通道连接失败（继续尝试）：${e.message}")
         }
     }
 

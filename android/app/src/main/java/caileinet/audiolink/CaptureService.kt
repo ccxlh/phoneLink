@@ -154,10 +154,11 @@ class CaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        // 已有会话在运行时收到新启动：先完整停止旧会话（释放采集/投影/锁），避免资源叠加泄漏
+        // 已有会话在运行时收到新启动：先完整停止旧会话（释放采集/投影/锁），避免资源叠加泄漏。
+        // finishService=false：不能 stopSelf，否则系统会销毁刚开始的新会话。
         if (running) {
             Logger.w("Service", "已有会话在运行，先停止旧会话再启动新会话")
-            stopAll("重新启动")
+            stopAll("重新启动", finishService = false)
         }
 
         Logger.startNewSession(applicationContext)
@@ -251,50 +252,55 @@ class CaptureService : Service() {
             Logger.i("Capture", "采集开始 ${sampleRate}Hz/2ch/16bit，最小缓冲 $minBuf，实际 $bufferBytes")
 
             val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
-            val onConnectedCb: (Long) -> Unit = cb@{ pcClockMs ->
-                // 停止已发起时不再二次静音/改状态，避免与 stopAll 竞态把刚恢复的音量又压回 0
-                if (!running) return@cb
-                clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
-                if (pcClockMs > 0) {
-                    Logger.i("Sync", "PC 墙钟 $pcClockMs，手机 ${System.currentTimeMillis()}，差值 ${clockOffsetMs}ms")
-                }
-                if (muteOnConnect) {
-                    when (VolumeGuard.mute(this)) {
-                        VolumeGuard.MuteResult.MUTED -> {
-                            muteStatus = "已静音本机"
-                            lastEnforceMs = SystemClock.elapsedRealtime()
-                            startVolumeGuard()
-                        }
-                        VolumeGuard.MuteResult.ALREADY_SILENT -> {
-                            muteStatus = "本机原本静音"
-                        }
-                        VolumeGuard.MuteResult.FAILED -> {
-                            muteStatus = "静音失败，自动重试中"
-                            startMuteRetry()
-                        }
+            val onConnectedCb: (Long) -> Unit = { pcClockMs ->
+                // 统一投递到主线程，与 stopAll 串行执行，彻底消除跨线程竞态；
+                // 停止已发起时不再二次静音/改状态，避免把刚恢复的音量又压回 0
+                handler.post {
+                    if (!running) return@post
+                    clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
+                    if (pcClockMs > 0) {
+                        Logger.i("Sync", "PC 墙钟 $pcClockMs，手机 ${System.currentTimeMillis()}，差值 ${clockOffsetMs}ms")
                     }
-                } else {
-                    muteStatus = "未静音（手动关闭）"
+                    if (muteOnConnect) {
+                        when (VolumeGuard.mute(this)) {
+                            VolumeGuard.MuteResult.MUTED -> {
+                                muteStatus = "已静音本机"
+                                lastEnforceMs = SystemClock.elapsedRealtime()
+                                startVolumeGuard()
+                            }
+                            VolumeGuard.MuteResult.ALREADY_SILENT -> {
+                                muteStatus = "本机原本静音"
+                            }
+                            VolumeGuard.MuteResult.FAILED -> {
+                                muteStatus = "静音失败，自动重试中"
+                                startMuteRetry()
+                            }
+                        }
+                    } else {
+                        muteStatus = "未静音（手动关闭）"
+                    }
+                    if (keepAwakeRequested) acquireScreenLock()
+                    state = CaptureState.STREAMING
+                    status = "已连接 $displayName"
+                    updateNotification("$status，$muteStatus")
+                    AlarmScheduler.schedule(this)
                 }
-                if (keepAwakeRequested) handler.post { acquireScreenLock() }
-                state = CaptureState.STREAMING
-                status = "已连接 $displayName"
-                updateNotification("$status，$muteStatus")
-                AlarmScheduler.schedule(this)
             }
+            // 断线回调同样投递主线程，保证 stopAll 全部在主线程串行执行
             val transport: AudioTransport = when (mode) {
-                MODE_DLNA -> DlnaSender(host, port, dlnaControl, displayName, onConnectedCb) { reason -> stopAll(reason) }
+                MODE_DLNA -> DlnaSender(host, port, dlnaControl, displayName, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
                 MODE_AIRPLAY -> if (ap2) {
-                    AirPlay2Sender(host, port, onConnectedCb) { reason -> stopAll(reason) }
+                    AirPlay2Sender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
                 } else {
-                    RaopSender(host, port, onConnectedCb) { reason -> stopAll(reason) }
+                    RaopSender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
                 }
-                else -> UdpSender(host, port, onConnectedCb) { reason -> stopAll(reason) }
+                else -> UdpSender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
             }
             sender = transport
+            // 必须先置 running 再启动传输：设备响应快时连接回调不能因 running 仍为 false 被丢弃
+            running = true
             transport.start()
 
-            running = true
             captureThread = Thread({
                 val buf = ByteArray(frameBytes)
                 var readErrors = 0
@@ -393,7 +399,7 @@ class CaptureService : Service() {
         Logger.w("Volume", "检测到音量被改到 $current，已压回 0")
     }
 
-    private fun stopAll(reason: String) {
+    private fun stopAll(reason: String, finishService: Boolean = true) {
         // 原子守卫：主线程与传输线程可能同时触发停止，避免双重释放
         if (!stopGuard.compareAndSet(false, true)) return
         running = false
@@ -405,7 +411,15 @@ class CaptureService : Service() {
         handler.removeCallbacks(muteRetryTask)
         stopVolumeGuard()
 
-        // 先恢复音量再做资源清理，缩短全程静音的时间
+        // 先 rec.stop()：READ_BLOCKING 阻塞在 native 层，interrupt 唤不醒，只有 stop 能解除阻塞
+        val rec = record
+        record = null
+        try {
+            if (rec != null && rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
+        } catch (_: Exception) {
+        }
+
+        // 先恢复音量再做其余资源清理，缩短全程静音的时间
         val restored = VolumeGuard.restore(this, reason)
 
         try {
@@ -425,14 +439,8 @@ class CaptureService : Service() {
             ct?.join(500)
         } catch (_: Exception) {
         }
-
-        val rec = record
-        record = null
         try {
-            if (rec != null) {
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
-                rec.release()
-            }
+            rec?.release()
         } catch (_: Exception) {
         }
 
@@ -458,17 +466,19 @@ class CaptureService : Service() {
         muteStatus = if (restored >= 0) "音量已恢复到 $restored" else ""
         Logger.i("Service", "已停止，恢复音量结果 $restored")
 
-        if (VolumeGuard.isMuted(this)) {
-            // 投影已结束，mediaProjection 前台服务会被系统回收，无法继续监听解锁。
-            // 交给独立的 specialUse 恢复服务（START_STICKY）在解锁后恢复残留静音。
-            Logger.w("Service", "音量尚未恢复，交由独立恢复服务在解锁后恢复")
-            AlarmScheduler.schedule(this)
-            VolumeRecoveryService.start(this)
-        } else {
-            AlarmScheduler.cancel(this)
+        if (finishService) {
+            if (VolumeGuard.isMuted(this)) {
+                // 投影已结束，mediaProjection 前台服务会被系统回收，无法继续监听解锁。
+                // 交给独立的 specialUse 恢复服务（START_STICKY）在解锁后恢复残留静音。
+                Logger.w("Service", "音量尚未恢复，交由独立恢复服务在解锁后恢复")
+                AlarmScheduler.schedule(this)
+                VolumeRecoveryService.start(this)
+            } else {
+                AlarmScheduler.cancel(this)
+            }
+            stopForegroundCompat()
+            stopSelf()
         }
-        stopForegroundCompat()
-        stopSelf()
         stopGuard.set(false)
     }
 

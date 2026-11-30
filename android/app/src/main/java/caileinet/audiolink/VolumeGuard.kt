@@ -81,6 +81,11 @@ object VolumeGuard {
             val savedMax = p.getInt(KEY_MAX, 0)
             val currentMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            // 极端异常设备返回上限 <=0 时 coerceIn(1, currentMax) 会抛异常，直接放弃本次恢复
+            if (currentMax <= 0) {
+                Logger.w("Volume", "恢复跳过：当前设备音量上限异常 $currentMax。原因 $reason")
+                return -1
+            }
             if (current != 0) {
                 Logger.w("Volume", "恢复跳过：当前已是 $current，判定用户手动改过，清除标记。原因 $reason")
                 clearFlag(ctx)

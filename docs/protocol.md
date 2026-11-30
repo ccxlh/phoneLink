@@ -86,7 +86,7 @@
 - 缓冲上限 600 ms，目标水位自适应 75-240 ms（见上文缓冲策略）。
 - 数据不足时只输出能取到的部分，其余补静音，绝不越过可取数据边界。
 - 连续 3 秒无任何包，判定断线，停流。
-- 串流期间用 SetThreadExecutionState（ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED）阻止电脑休眠与自动锁屏，避免锁屏/睡眠挂起网络与音频导致断流；停止串流时清除，恢复正常电源策略。这是现代 API，非弃用接口。
+- 串流期间在接收循环里每 200ms 脉冲调用 SetThreadExecutionState（ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED，不带 ES_CONTINUOUS）阻止电脑休眠与自动锁屏，避免锁屏/睡眠挂起网络与音频导致断流。不带 ES_CONTINUOUS 即非持续占用，停止串流后不再脉冲，系统自动恢复正常电源策略；脉冲模式不绑定特定线程，跨线程安全。这是现代 API，非弃用接口。
 
 ## 后续版本预留
 
