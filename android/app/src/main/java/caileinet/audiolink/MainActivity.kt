@@ -21,7 +21,6 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -54,14 +53,8 @@ class MainActivity : Activity() {
     private lateinit var muteCheck: CheckBox
     private lateinit var wakeCheck: CheckBox
     private lateinit var setupView: TextView
-    private lateinit var genericStatusView: TextView
-    private lateinit var genericStopButton: Button
     private lateinit var dlnaButton: Button
     private lateinit var airplayButton: Button
-    private lateinit var pcPage: View
-    private lateinit var genericPage: View
-    private lateinit var pcTabButton: Button
-    private lateinit var genericTabButton: Button
     private lateinit var announcer: TextView
     private var announceToggle = false
     private var foundHost: String? = null
@@ -96,20 +89,17 @@ class MainActivity : Activity() {
                 }
             }
             actionButton.text = when (state) {
-                CaptureState.IDLE, CaptureState.STOPPED -> "开始使用"
+                CaptureState.IDLE, CaptureState.STOPPED -> "连接到PC"
                 CaptureState.CONNECTING -> "取消连接"
                 CaptureState.STREAMING -> "停止"
             }
             actionButton.contentDescription = actionButton.text
-            genericStatusView.text = CaptureService.status
             // 状态变化时同步播报，避免读屏停留在「等待应答」不跟随连接结果
             val curStatus = CaptureService.status
             if (curStatus != lastAnnouncedStatus) {
                 lastAnnouncedStatus = curStatus
                 announce(curStatus)
             }
-            val active = state == CaptureState.CONNECTING || state == CaptureState.STREAMING
-            genericStopButton.isEnabled = active
             handler.postDelayed(this, 400)
         }
     }
@@ -146,32 +136,8 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        pcPage = buildPcPage()
-        genericPage = buildGenericPage()
-
-        val tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        pcTabButton = Button(this).apply {
-            text = "PC连接"
-            textSize = 17f
-            minHeight = dp(52)
-            setOnClickListener { selectTab(true) }
-        }
-        genericTabButton = Button(this).apply {
-            text = "通用连接"
-            textSize = 17f
-            minHeight = dp(52)
-            setOnClickListener { selectTab(false) }
-        }
-        tabBar.addView(pcTabButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        tabBar.addView(genericTabButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(tabBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
-        val content = FrameLayout(this)
-        content.addView(pcPage, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        content.addView(genericPage, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        root.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        selectTab(true)
+        // 单页布局：不再分选项卡，所有入口按使用频率从上到下排列，读屏线性可达
+        root.addView(buildPage(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // 无障碍播报：Android 16 起 announceForAccessibility 已弃用，
         // 改用 assertive 实时区域（live region），文本变化即由读屏播报，12-17 通用。
@@ -192,16 +158,8 @@ class MainActivity : Activity() {
         announcer.text = if (announceToggle) msg else msg + "\u200B"
     }
 
-    /** 切换「PC连接 / 通用连接」标签；选中态供读屏播报 */
-    private fun selectTab(pc: Boolean) {
-        pcPage.visibility = if (pc) View.VISIBLE else View.GONE
-        genericPage.visibility = if (pc) View.GONE else View.VISIBLE
-        pcTabButton.isSelected = pc
-        genericTabButton.isSelected = !pc
-        (if (pc) genericPage else pcPage).clearFocus()
-    }
-
-    private fun buildPcPage(): ScrollView {
+    /** 合并后的单页：DLNA连接、AirPlay连接、连接到PC、保持亮屏、静音本机、后台设置、分享日志、说明 */
+    private fun buildPage(): ScrollView {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(28), dp(20), dp(24))
@@ -226,9 +184,26 @@ class MainActivity : Activity() {
         }
         root.addView(detailView)
 
+        dlnaButton = Button(this).apply {
+            text = "DLNA连接（电视 / 音箱）"
+            textSize = 18f
+            minHeight = dp(60)
+            setOnClickListener { onProtocolClicked(CaptureService.MODE_DLNA) }
+        }
+        root.addView(dlnaButton)
+
+        airplayButton = Button(this).apply {
+            text = "AirPlay连接（音箱 / 接收端）"
+            textSize = 18f
+            minHeight = dp(60)
+            setOnClickListener { onProtocolClicked(CaptureService.MODE_AIRPLAY) }
+        }
+        root.addView(airplayButton)
+
         root.addView(TextView(this).apply {
             text = "电脑 IP 地址"
             textSize = 16f
+            setPadding(0, dp(12), 0, 0)
         })
 
         ipView = EditText(this).apply {
@@ -247,15 +222,13 @@ class MainActivity : Activity() {
         }
         root.addView(findButton)
 
-        muteCheck = CheckBox(this).apply {
-            text = "连接成功后静音本机"
-            textSize = 16f
-            isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_MUTE, true)
-            setOnCheckedChangeListener { _, checked ->
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_MUTE, checked).apply()
-            }
+        actionButton = Button(this).apply {
+            text = "连接到PC"
+            textSize = 20f
+            minHeight = dp(64)
+            setOnClickListener { onActionClicked() }
         }
-        root.addView(muteCheck)
+        root.addView(actionButton)
 
         wakeCheck = CheckBox(this).apply {
             text = "串流期间保持屏幕常亮（避免自动锁屏断开）"
@@ -267,13 +240,15 @@ class MainActivity : Activity() {
         }
         root.addView(wakeCheck)
 
-        actionButton = Button(this).apply {
-            text = "开始使用"
-            textSize = 20f
-            minHeight = dp(64)
-            setOnClickListener { onActionClicked() }
+        muteCheck = CheckBox(this).apply {
+            text = "连接成功后静音本机"
+            textSize = 16f
+            isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_MUTE, true)
+            setOnCheckedChangeListener { _, checked ->
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_MUTE, checked).apply()
+            }
         }
-        root.addView(actionButton)
+        root.addView(muteCheck)
 
         setupView = TextView(this).apply {
             textSize = 14f
@@ -296,60 +271,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "步骤：填好电脑 IP，点开始使用，在系统弹窗里点确认。连接成功后手机自动静音，声音从电脑出来。勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。点停止只停止连接，不会自动清空日志；需要日志时点分享日志，会合并成一个文件唤起系统分享，本地日志保留不删除。"
-            textSize = 14f
-            setPadding(0, dp(18), 0, 0)
-        })
-
-        return ScrollView(this).apply { addView(root) }
-    }
-
-    private fun buildGenericPage(): ScrollView {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(28), dp(20), dp(24))
-        }
-
-        root.addView(TextView(this).apply {
-            text = "把手机声音推给电视、音箱等支持通用协议的设备。点协议按钮查找设备，找到后点设备名即连接；连接成功后手机自动静音，声音从设备出来。是否静音与保持常亮沿用 PC连接 页的勾选。"
-            textSize = 15f
-            setPadding(0, 0, 0, dp(12))
-        })
-
-        dlnaButton = Button(this).apply {
-            text = "DLNA（电视 / 音箱）"
-            textSize = 18f
-            minHeight = dp(60)
-            setOnClickListener { onProtocolClicked(CaptureService.MODE_DLNA) }
-        }
-        root.addView(dlnaButton)
-
-        airplayButton = Button(this).apply {
-            text = "AirPlay（音箱 / 接收端）"
-            textSize = 18f
-            minHeight = dp(60)
-            setOnClickListener { onProtocolClicked(CaptureService.MODE_AIRPLAY) }
-        }
-        root.addView(airplayButton)
-
-        genericStatusView = TextView(this).apply {
-            text = CaptureService.status
-            textSize = 18f
-            setPadding(0, dp(16), 0, dp(8))
-        }
-        root.addView(genericStatusView)
-
-        genericStopButton = Button(this).apply {
-            text = "停止连接"
-            textSize = 18f
-            minHeight = dp(56)
-            isEnabled = false
-            setOnClickListener { stopOnly() }
-        }
-        root.addView(genericStopButton)
-
-        root.addView(TextView(this).apply {
-            text = "说明：DLNA 设备自身缓冲较大，延迟比 PC 连接高，适合听音乐。AirPlay 同时支持 AirPlay 1（shairport-sync、旧款 AirPort Express 等）与 AirPlay 2（小米 Sound 2 Pro 等新款音箱）；强制苹果认证或要求配对码的设备可能连不上。所有模式的声音都来自投屏采集，按电源键手动锁屏仍会断开并恢复音量。"
+            text = "说明：DLNA连接、AirPlay连接点按钮后自动查找设备，找到后点设备名即连接。DLNA 设备自身缓冲较大，延迟比 PC 连接高，适合听音乐。AirPlay 同时支持 AirPlay 1（shairport-sync、旧款 AirPort Express 等）与 AirPlay 2（小米 Sound 2 Pro 等新款音箱）；强制苹果认证或要求配对码的设备可能连不上。连接到PC：填好电脑 IP 或点自动查找电脑，再点连接到PC，在系统弹窗里点确认。连接成功后按「静音本机」勾选静音手机，声音从目标设备出来；勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。两个勾选对所有连接方式生效。所有模式的声音都来自投屏采集。点停止只停止连接，不会自动清空日志；需要日志时点分享日志，会合并成一个文件唤起系统分享，本地日志保留不删除。"
             textSize = 14f
             setPadding(0, dp(18), 0, 0)
         })
