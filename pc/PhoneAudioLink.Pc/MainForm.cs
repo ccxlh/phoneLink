@@ -129,7 +129,7 @@ public sealed class MainForm : Form
     {
         try
         {
-            var dir = Path.Combine(AppContext.BaseDirectory, "logs");
+            var dir = Path.Combine(Config.DataDir, "logs");
             Directory.CreateDirectory(dir);
             Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
         }

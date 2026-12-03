@@ -4,10 +4,13 @@ using System.Text.Json;
 
 namespace PhoneAudioLink.Pc;
 
-/// <summary>绿色配置：只写 exe 同目录 config.json，不写注册表、不写用户目录。</summary>
+/// <summary>绿色配置：只写 exe 同目录 data 文件夹内的 config.json，不写注册表、不写用户目录。</summary>
 public static class Config
 {
-    private static string FilePath => Path.Combine(AppContext.BaseDirectory, "config.json");
+    /// <summary>运行数据根目录：exe 同目录的 data 文件夹，配置与日志都归拢在其中。</summary>
+    public static string DataDir => Path.Combine(AppContext.BaseDirectory, "data");
+
+    private static string FilePath => Path.Combine(DataDir, "config.json");
 
     public sealed class Data
     {
@@ -35,6 +38,7 @@ public static class Config
     {
         try
         {
+            Directory.CreateDirectory(DataDir);
             File.WriteAllText(FilePath, JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch (Exception ex)

@@ -10,6 +10,13 @@
     <RootNamespace>PhoneAudioLink.Pc</RootNamespace>
     <Version>1.0.0</Version>
     <SatelliteResourceLanguages>zh-CN</SatelliteResourceLanguages>
+    <!-- 单文件发布：托管 DLL 全部打包进 exe，运行目录只剩主程序与 data 文件夹。
+         仍为框架依赖（需已装 .NET Desktop 运行时），不写注册表，保持绿色。
+         IncludeNativeLibrariesForSelfExtract 确保若有原生库也一并打包，不在 exe 旁散落文件。 -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <DebugType>embedded</DebugType>
   </PropertyGroup>
 
   <ItemGroup>

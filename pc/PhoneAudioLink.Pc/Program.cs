@@ -24,6 +24,7 @@ internal static class Program
         }
 
         var console = Array.Exists(args, a => a == "--console");
+        MigrateLegacyData();
         var port = Config.Load().Port;
         for (var i = 0; i < args.Length - 1; i++)
         {
@@ -31,7 +32,7 @@ internal static class Program
                 port = p;
         }
 
-        Log.Init(AppContext.BaseDirectory);
+        Log.Init(Config.DataDir);
         var engine = new AudioEngine();
 
         if (console)
@@ -50,6 +51,37 @@ internal static class Program
             engine.Start(port);
             Application.Run(new MainForm(engine));
             engine.Stop();
+        }
+    }
+
+    /// <summary>
+    /// 旧版把 config.json 与 logs 直接放在 exe 同目录；归拢到 data 文件夹后，
+    /// 首次启动把旧文件迁移过去，避免用户已有配置与日志丢失。迁移失败不影响运行。
+    /// </summary>
+    private static void MigrateLegacyData()
+    {
+        try
+        {
+            var baseDir = AppContext.BaseDirectory;
+            var dataDir = Config.DataDir;
+            var oldConfig = Path.Combine(baseDir, "config.json");
+            var newConfig = Path.Combine(dataDir, "config.json");
+            if (File.Exists(oldConfig) && !File.Exists(newConfig))
+            {
+                Directory.CreateDirectory(dataDir);
+                File.Move(oldConfig, newConfig);
+            }
+            var oldLogs = Path.Combine(baseDir, "logs");
+            var newLogs = Path.Combine(dataDir, "logs");
+            if (Directory.Exists(oldLogs) && !Directory.Exists(newLogs))
+            {
+                Directory.CreateDirectory(dataDir);
+                Directory.Move(oldLogs, newLogs);
+            }
+        }
+        catch
+        {
+            // 迁移失败时按新目录全新开始，不阻断启动
         }
     }
 }
