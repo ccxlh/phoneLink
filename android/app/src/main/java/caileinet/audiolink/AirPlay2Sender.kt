@@ -377,6 +377,20 @@ class AirPlay2Sender(
 
     // ------------------------------ RTSP（明文 / HAP 加密） ------------------------------
 
+    /** 调整接收端音量（分贝，-144 静音..0 最大）。须在后台线程调用；返回设备是否接受。 */
+    fun setVolumeDb(db: Double): Boolean {
+        if (!running || !connected) return false
+        return try {
+            val body = String.format(java.util.Locale.US, "volume: %.1f\r\n", db)
+            val r = rtsp("SET_PARAMETER", body = body.toByteArray(Charsets.US_ASCII), contentType = "text/parameters")
+            Logger.i("AP2", "音量设置 ${db}dB 应答 ${r.first}")
+            r.first in 200..299
+        } catch (e: Exception) {
+            Logger.w("AP2", "音量设置失败：${e.message}")
+            false
+        }
+    }
+
     private fun rtsp(
         method: String,
         path: String = "",

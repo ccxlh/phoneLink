@@ -19,6 +19,8 @@ class DlnaSender(
     private val host: String,
     private val port: Int,
     private val controlPath: String,
+    /** RenderingControl 控制地址，null 表示设备不支持音量服务 */
+    private val rcPath: String?,
     private val deviceName: String,
     private val onConnected: (Long) -> Unit,
     private val onDisconnected: (String) -> Unit,
@@ -232,36 +234,55 @@ class DlnaSender(
         }
     }
 
-    private fun soap(action: String, body: String): Boolean {
-        val url = URL("http", host, port, controlPath)
+    private fun soap(action: String, body: String): Boolean =
+        soapRequest("AVTransport", controlPath, action, body) != null
+
+    /** 查询渲染器当前音量 0-100，失败返回 null。须在后台线程调用。 */
+    fun getVolume(): Int? {
+        val resp = soapRequest(
+            "RenderingControl", rcPath ?: return null, "GetVolume",
+            "<InstanceID>0</InstanceID><Channel>Master</Channel>"
+        ) ?: return null
+        return Regex("<CurrentVolume>(\\d+)</CurrentVolume>").find(resp)?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    /** 设置渲染器音量 0-100。须在后台线程调用。 */
+    fun setVolume(percent: Int): Boolean = soapRequest(
+        "RenderingControl", rcPath ?: return false, "SetVolume",
+        "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>$percent</DesiredVolume>"
+    ) != null
+
+    /** 发 SOAP 请求，2xx 返回应答体，否则返回 null。path 可为完整 URL（音量服务跨主机/端口时）。 */
+    private fun soapRequest(service: String, path: String, action: String, body: String): String? {
+        val url = if (path.startsWith("http")) URL(path) else URL("http", host, port, path)
         val conn = url.openConnection() as HttpURLConnection
         conn.connectTimeout = 3000
         conn.readTimeout = 5000
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
-        conn.setRequestProperty("SOAPAction", "\"urn:schemas-upnp-org:service:AVTransport:1#$action\"")
+        conn.setRequestProperty("SOAPAction", "\"urn:schemas-upnp-org:service:$service:1#$action\"")
         val envelope = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
                 "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
                 "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
-                "<s:Body><u:$action xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">" +
+                "<s:Body><u:$action xmlns:u=\"urn:schemas-upnp-org:service:$service:1\">" +
                 body + "</u:$action></s:Body></s:Envelope>"
         return try {
             conn.outputStream.use { it.write(envelope.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             if (code in 200..299) {
                 Logger.i("Dlna", "$action 成功")
-                true
+                try { conn.inputStream.bufferedReader().use { it.readText() } } catch (_: Exception) { "" }
             } else {
                 val err = try {
                     conn.errorStream?.bufferedReader()?.use { it.readText() }?.take(300) ?: ""
                 } catch (_: Exception) { "" }
                 Logger.w("Dlna", "$action 失败 HTTP $code $err")
-                false
+                null
             }
         } catch (e: Exception) {
             Logger.w("Dlna", "$action 异常：${e.message}")
-            false
+            null
         } finally {
             conn.disconnect()
         }

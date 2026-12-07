@@ -138,7 +138,8 @@ class VolumeRecoveryService : Service() {
     }
 
     companion object {
-        private const val NOTIF_ID = 1002
+        // 1002 已被 AdbPairingService 占用，同 ID 会互相顶掉通知
+        private const val NOTIF_ID = 1003
 
         fun start(ctx: Context) {
             val intent = Intent(ctx, VolumeRecoveryService::class.java)

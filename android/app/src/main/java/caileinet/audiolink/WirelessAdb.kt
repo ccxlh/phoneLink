@@ -1,0 +1,225 @@
+package caileinet.audiolink
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import com.flyfishxu.kadb.Kadb
+import com.flyfishxu.kadb.cert.KadbCert
+import com.flyfishxu.kadb.cert.KadbPrivateKeyStore
+import com.flyfishxu.kadb.shell.AdbShellPacket
+import com.flyfishxu.kadb.shell.AdbShellStream
+import kotlinx.coroutines.runBlocking
+import java.io.File
+import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * 内置无线调试 ADB 客户端封装（基于纯 Kotlin 库 Kadb，免装 Shizuku）。
+ * - 密钥持久化在 files/adb_key/private_key.pem，配对终身一次；
+ * - 经 mDNS 发现本机 _adb-tls-pairing / _adb-tls-connect 端口；
+ * - 配对成功后用同一密钥 TLS 连接 adbd，openShell 拉起 ShellAudioServer 并保持流打开作为存活心跳。
+ */
+object WirelessAdb {
+
+    private const val PREFS = "audiolink"
+    private const val KEY_PAIRED = "adb_paired"
+
+    /** 配置 Kadb 密钥存储（应用私有目录）。每次配对/连接前调用，幂等。 */
+    fun init(ctx: Context) {
+        val dir = File(ctx.filesDir, "adb_key").apply { mkdirs() }
+        val keyFile = File(dir, "private_key.pem")
+        KadbCert.configure(object : KadbPrivateKeyStore {
+            override fun readPrivateKeyPem(): ByteArray? =
+                if (keyFile.exists()) keyFile.readBytes() else null
+
+            override fun writePrivateKeyPemAtomic(privateKeyPem: ByteArray) {
+                val tmp = File(dir, "private_key.tmp")
+                tmp.writeBytes(privateKeyPem)
+                if (!tmp.renameTo(keyFile)) {
+                    keyFile.writeBytes(privateKeyPem)
+                    tmp.delete()
+                }
+            }
+
+            override fun clear() {
+                keyFile.delete()
+            }
+        })
+    }
+
+    fun isPaired(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PAIRED, false)
+
+    fun setPaired(ctx: Context, value: Boolean) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_PAIRED, value).apply()
+    }
+
+    /**
+     * 发现本机无线调试端口。pairing=true 找配对端口，false 找连接端口。
+     * 返回端口号（连接一律走 127.0.0.1），超时未发现返回 null。调用方须在后台线程。
+     */
+    fun discoverPort(ctx: Context, pairing: Boolean, timeoutMs: Long): Int? {
+        val serviceType = if (pairing) "_adb-tls-pairing._tcp." else "_adb-tls-connect._tcp."
+        val nsd = ctx.applicationContext.getSystemService(NsdManager::class.java)
+        val found = AtomicInteger(-1)
+        val callbacks = CopyOnWriteArrayList<NsdManager.ServiceInfoCallback>()
+        // 局域网里其他开了无线调试的设备也会广播同类服务；只认本机 IP，
+        // 否则拿别家端口连 127.0.0.1 必然失败。解析不到主机名时放行（兼容旧行为）。
+        val localIp = NetUtil.localIpv4()
+        fun isSelf(host: String?): Boolean = host == null || host == localIp || host == "127.0.0.1"
+
+        val listener = if (Build.VERSION.SDK_INT >= 34) {
+            object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(serviceType: String) {}
+                override fun onServiceFound(info: NsdServiceInfo) {
+                    val cb = object : NsdManager.ServiceInfoCallback {
+                        override fun onServiceUpdated(resolved: NsdServiceInfo) {
+                            val addr = resolved.hostAddresses.firstOrNull { it is java.net.Inet4Address }
+                                ?: resolved.hostAddresses.firstOrNull()
+                            if (resolved.port > 0 && isSelf(addr?.hostAddress)) {
+                                found.compareAndSet(-1, resolved.port)
+                            }
+                        }
+                        override fun onServiceLost() {}
+                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
+                        override fun onServiceInfoCallbackUnregistered() {}
+                    }
+                    callbacks.add(cb)
+                    try { nsd.registerServiceInfoCallback(info, ctx.mainExecutor, cb) } catch (_: Exception) {}
+                }
+                override fun onServiceLost(info: NsdServiceInfo) {}
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            }
+        } else {
+            object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(serviceType: String) {}
+                override fun onServiceFound(info: NsdServiceInfo) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        nsd.resolveService(info, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(i: NsdServiceInfo, errorCode: Int) {}
+                            override fun onServiceResolved(i: NsdServiceInfo) {
+                                @Suppress("DEPRECATION")
+                                val host = i.host?.hostAddress
+                                if (i.port > 0 && isSelf(host)) found.compareAndSet(-1, i.port)
+                            }
+                        })
+                    } catch (_: Exception) {}
+                }
+                override fun onServiceLost(info: NsdServiceInfo) {}
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            }
+        }
+
+        return try {
+            nsd.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline && found.get() < 0) Thread.sleep(100)
+            found.get().takeIf { it > 0 }
+        } catch (e: Exception) {
+            Logger.e("Adb", "mDNS 发现失败", e)
+            null
+        } finally {
+            try { nsd.stopServiceDiscovery(listener) } catch (_: Exception) {}
+            if (Build.VERSION.SDK_INT >= 34) {
+                for (cb in callbacks) try { nsd.unregisterServiceInfoCallback(cb) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    /** 与本机 adbd 配对（SPAKE2 + TLS）。成功持久化 paired 标志。调用方须在后台线程。 */
+    fun pair(ctx: Context, port: Int, code: String): Boolean {
+        init(ctx)
+        return try {
+            val result: Any? = runBlocking { Kadb.pair("127.0.0.1", port, code) }
+            // start() 可能返回 Boolean 或 Unit；返回 false 视为失败，其余无异常即成功
+            if (result is Boolean && !result) {
+                Logger.w("Adb", "配对失败（配对码错误或端口已刷新）")
+                false
+            } else {
+                setPaired(ctx, true)
+                Logger.i("Adb", "无线调试配对成功")
+                true
+            }
+        } catch (e: Exception) {
+            Logger.e("Adb", "配对异常", e)
+            false
+        }
+    }
+
+    /** 持有 ADB 连接与 shell 流；关闭即终止 ShellAudioServer（stdin EOF + 套接字断开）。 */
+    class ShellHandle(private val kadb: Kadb, private val stream: AdbShellStream) : AutoCloseable {
+        override fun close() {
+            try { stream.close() } catch (_: Exception) {}
+            try { kadb.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * 经无线调试连接本机 adbd，拉起 ShellAudioServer 并保持 shell 流打开。
+     * connectPort 为 mDNS 发现的连接端口；serverPort/token 为 CaptureService 本地监听参数。
+     * 调用方须在后台线程。
+     */
+    fun launchShellServer(
+        ctx: Context,
+        connectPort: Int,
+        serverPort: Int,
+        token: String,
+        sampleRate: Int,
+        frameBytes: Int,
+    ): ShellHandle {
+        init(ctx)
+        val kadb = Kadb.create("127.0.0.1", connectPort, 5000, 0)
+        try {
+            val apkPath = kadb.shell("pm path caileinet.audiolink | head -1 | cut -d: -f2").allOutput.trim()
+            if (apkPath.isEmpty()) {
+                throw IllegalStateException("未取得本应用 APK 路径")
+            }
+            val cmd = "CLASSPATH=$apkPath app_process / caileinet.audiolink.ShellAudioServer " +
+                    "$serverPort $token $sampleRate $frameBytes"
+            Logger.i("Adb", "拉起全通道采集进程：$cmd")
+            val stream = kadb.openShell(cmd)
+            // 读取采集进程的 stdout/stderr/exit 并记日志，暴露 app_process 崩溃 / REMOTE_SUBMIX 初始化失败等真实原因
+            Thread {
+                try {
+                    while (true) {
+                        when (val p = stream.read()) {
+                            is AdbShellPacket.StdOut -> {
+                                val s = String(p.payload).trim()
+                                if (s.isNotEmpty()) Logger.i("ShellSrv", s)
+                            }
+                            is AdbShellPacket.StdError -> {
+                                val s = String(p.payload).trim()
+                                if (s.isNotEmpty()) Logger.w("ShellSrv", s)
+                            }
+                            is AdbShellPacket.Exit -> {
+                                Logger.w("ShellSrv", "采集进程退出 code=${p.payload[0].toUByte().toInt()}")
+                                break
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // 流关闭（停止）时 read 抛异常，正常退出
+                }
+            }.apply { isDaemon = true; name = "shell-srv-log" }.start()
+            return ShellHandle(kadb, stream)
+        } catch (e: Exception) {
+            // shell/openShell 抛异常时连接已建立，必须关闭，否则重试会泄漏 TLS 连接
+            try { kadb.close() } catch (_: Exception) {}
+            throw e
+        }
+    }
+
+    fun randomToken(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+}

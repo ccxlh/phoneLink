@@ -11,13 +11,13 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     namespace 'caileinet.audiolink'
-    compileSdk 36
+    compileSdk 37
 
     defaultConfig {
         applicationId "caileinet.audiolink"
         minSdk 29
         targetSdk 34
-        versionCode 36
+        versionCode 44
         versionName "1.0.0"
     }
 
@@ -47,6 +47,20 @@ android {
     kotlinOptions {
         jvmTarget = '17'
     }
+
+    // Kadb 传递引入 BouncyCastle 1.86（bcpkix/bcutil/bcprov）与 jspecify，
+    // 多个 jar 含同名 OSGI/MANIFEST 元数据，合并时排除避免冲突
+    packaging {
+        resources {
+            excludes += [
+                'META-INF/versions/9/OSGI-INF/MANIFEST.MF',
+                'META-INF/versions/*/OSGI-INF/**',
+                'META-INF/DEPENDENCIES',
+                'META-INF/LICENSE*',
+                'META-INF/NOTICE*'
+            ]
+        }
+    }
 }
 
 tasks.register('copyApkToDist', Copy) {
@@ -60,4 +74,8 @@ dependencies {
     implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
     // AirPlay 2：RTSP SETUP 的二进制 plist 编解码
     implementation 'com.googlecode.plist:dd-plist:1.28'
+    // 二期全通道：纯 Kotlin ADB 客户端（SPAKE2 配对 + TLS 连接 + shell），免装 Shizuku
+    implementation 'com.flyfishxu:kadb:2.1.5'
+    // Kadb.pair 为 suspend，需协程 runBlocking 桥接
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
 }

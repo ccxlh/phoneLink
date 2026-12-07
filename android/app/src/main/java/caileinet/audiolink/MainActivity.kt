@@ -40,6 +40,8 @@ class MainActivity : Activity() {
         private const val KEY_PENDING_PORT = "pending_port"
         private const val KEY_PENDING_CONTROL = "pending_control"
         private const val KEY_PENDING_AP2 = "pending_ap2"
+        private const val KEY_PENDING_RC = "pending_rc"
+        private const val KEY_ALL_CHANNEL = "all_channel"
         private const val REQ_PERM = 1001
         private const val REQ_PROJECTION = 1002
         private val IP_PATTERN = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
@@ -52,6 +54,8 @@ class MainActivity : Activity() {
     private lateinit var actionButton: Button
     private lateinit var muteCheck: CheckBox
     private lateinit var wakeCheck: CheckBox
+    private lateinit var allChannelCheck: CheckBox
+    private lateinit var adbStatusView: TextView
     private lateinit var setupView: TextView
     private lateinit var dlnaButton: Button
     private lateinit var airplayButton: Button
@@ -69,6 +73,8 @@ class MainActivity : Activity() {
         val port: Int,
         val control: String,
         val ap2: Boolean = false,
+        /** DLNA RenderingControl 地址，空串表示设备不支持音量服务 */
+        val rc: String = "",
     )
 
     private var pendingGeneric: GenericTarget? = null
@@ -100,6 +106,16 @@ class MainActivity : Activity() {
                 lastAnnouncedStatus = curStatus
                 announce(curStatus)
             }
+            // 配对成功后自动开启全通道（用户诉求：有授权了就直接选中获取全部声音）
+            if (AdbPairingService.lastResult == "配对成功") {
+                AdbPairingService.lastResult = null
+                if (WirelessAdb.isPaired(this@MainActivity) && !allChannelCheck.isChecked) {
+                    allChannelCheck.isChecked = true
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ALL_CHANNEL, true).apply()
+                    announce("无线调试配对成功，已开启全通道转发")
+                }
+            }
+            updateAdbStatus()
             handler.postDelayed(this, 400)
         }
     }
@@ -250,6 +266,39 @@ class MainActivity : Activity() {
         }
         root.addView(muteCheck)
 
+        allChannelCheck = CheckBox(this).apply {
+            text = "全通道转发（含读屏与系统音、锁屏不断，需无线调试）"
+            textSize = 16f
+            isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ALL_CHANNEL, false) &&
+                WirelessAdb.isPaired(this@MainActivity)
+            // 用点击监听而非勾选变化监听：未配对时程序化回退勾选不会再次触发
+            setOnClickListener {
+                if (isChecked && !WirelessAdb.isPaired(this@MainActivity)) {
+                    isChecked = false
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ALL_CHANNEL, false).apply()
+                    startPairingFlow()
+                } else {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_ALL_CHANNEL, isChecked).apply()
+                    announce(if (isChecked) "已开启全通道转发，连接时捕获包括读屏在内的全部声音" else "已关闭全通道转发，仅转发媒体声音")
+                    updateAdbStatus()
+                }
+            }
+        }
+        root.addView(allChannelCheck)
+
+        adbStatusView = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        root.addView(adbStatusView)
+
+        root.addView(Button(this).apply {
+            text = "配对无线调试（仅首次需要）"
+            textSize = 16f
+            minHeight = dp(52)
+            setOnClickListener { startPairingFlow() }
+        })
+
         setupView = TextView(this).apply {
             textSize = 14f
             setPadding(0, dp(14), 0, dp(6))
@@ -271,7 +320,7 @@ class MainActivity : Activity() {
         })
 
         root.addView(TextView(this).apply {
-            text = "说明：DLNA连接、AirPlay连接点按钮后自动查找设备，找到后点设备名即连接。DLNA 设备自身缓冲较大，延迟比 PC 连接高，适合听音乐。AirPlay 同时支持 AirPlay 1（shairport-sync、旧款 AirPort Express 等）与 AirPlay 2（小米 Sound 2 Pro 等新款音箱）；强制苹果认证或要求配对码的设备可能连不上。连接到PC：填好电脑 IP 或点自动查找电脑，再点连接到PC，在系统弹窗里点确认。连接成功后按「静音本机」勾选静音手机，声音从目标设备出来；勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。两个勾选对所有连接方式生效。所有模式的声音都来自投屏采集。点停止只停止连接，不会自动清空日志；需要日志时点分享日志，会合并成一个文件唤起系统分享，本地日志保留不删除。"
+            text = "说明：DLNA连接、AirPlay连接点按钮后自动查找设备，找到后点设备名即连接。DLNA 设备自身缓冲较大，延迟比 PC 连接高，适合听音乐。AirPlay 同时支持 AirPlay 1（shairport-sync、旧款 AirPort Express 等）与 AirPlay 2（小米 Sound 2 Pro 等新款音箱）；强制苹果认证或要求配对码的设备可能连不上。连接到PC：填好电脑 IP 或点自动查找电脑，再点连接到PC，在系统弹窗里点确认。连接成功后按「静音本机」勾选静音手机，声音从目标设备出来；勾选保持屏幕常亮时，屏幕变暗但一直点亮，不会自动锁屏；按电源键手动锁屏仍会断开并恢复音量。两个勾选对所有连接方式生效。所有模式的声音都来自投屏采集。勾选「全通道转发」后改经无线调试捕获包括读屏、系统提示音在内的全部声音，本机自动静音且锁屏不断连，首次需配对无线调试（配对一次永久有效）。点停止只停止连接，不会自动清空日志；需要日志时点分享日志，会合并成一个文件唤起系统分享，本地日志保留不删除。"
             textSize = 14f
             setPadding(0, dp(18), 0, 0)
         })
@@ -399,7 +448,7 @@ class MainActivity : Activity() {
             val targets: List<GenericTarget> = try {
                 if (mode == CaptureService.MODE_DLNA) {
                     DlnaDiscovery.scan(this).map {
-                        GenericTarget(mode, it.name, it.host, it.port, it.controlPath)
+                        GenericTarget(mode, it.name, it.host, it.port, it.controlPath, rc = it.rcPath ?: "")
                     }
                 } else {
                     RaopDiscovery.scan(this).map {
@@ -441,6 +490,27 @@ class MainActivity : Activity() {
     }
 
     private fun connectGeneric(target: GenericTarget) {
+        // 扫描耗时数秒，期间用户可能已另起连接；此时不能再自动连接顶掉现有会话
+        val state = CaptureService.state
+        if (state != CaptureState.IDLE && state != CaptureState.STOPPED) {
+            showTip("当前正在连接或串流，已取消本次自动连接。")
+            return
+        }
+        // 全通道模式：免投屏授权，直接经无线调试拉起采集并连接
+        if (allChannelEnabled()) {
+            val intent = Intent(this, CaptureService::class.java).apply {
+                putExtra(CaptureService.EXTRA_ALL_CHANNEL, true)
+                putExtra(CaptureService.EXTRA_MODE, target.mode)
+                putExtra(CaptureService.EXTRA_HOST, target.host)
+                putExtra(CaptureService.EXTRA_PORT, target.port)
+                putExtra(CaptureService.EXTRA_TARGET_NAME, target.name)
+                putExtra(CaptureService.EXTRA_DLNA_CONTROL, target.control)
+                putExtra(CaptureService.EXTRA_DLNA_RC, target.rc)
+                putExtra(CaptureService.EXTRA_AP2, target.ap2)
+            }
+            startAllChannelWithCheck(intent, "全通道已开始，等待 ${target.name} 应答")
+            return
+        }
         pendingGeneric = target
         // 持久化待连接目标：授权弹窗期间旋转/进程重建后仍能恢复，避免误当 PC 连接
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -451,6 +521,7 @@ class MainActivity : Activity() {
             .putInt(KEY_PENDING_PORT, target.port)
             .putString(KEY_PENDING_CONTROL, target.control)
             .putBoolean(KEY_PENDING_AP2, target.ap2)
+            .putString(KEY_PENDING_RC, target.rc)
             .apply()
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
@@ -479,6 +550,16 @@ class MainActivity : Activity() {
             .putBoolean(KEY_MUTE, muteCheck.isChecked)
             .putBoolean(KEY_KEEP_AWAKE, wakeCheck.isChecked)
             .apply()
+        // 全通道模式：免投屏授权，直接经无线调试拉起采集并连接
+        if (allChannelEnabled()) {
+            val intent = Intent(this, CaptureService::class.java).apply {
+                putExtra(CaptureService.EXTRA_ALL_CHANNEL, true)
+                putExtra(CaptureService.EXTRA_HOST, ip)
+                putExtra(CaptureService.EXTRA_PORT, port)
+            }
+            startAllChannelWithCheck(intent, "全通道已开始，等待电脑应答")
+            return
+        }
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
             @Suppress("DEPRECATION")
@@ -511,6 +592,7 @@ class MainActivity : Activity() {
                     port = p.getInt(KEY_PENDING_PORT, Protocol.PORT),
                     control = p.getString(KEY_PENDING_CONTROL, "").orEmpty(),
                     ap2 = p.getBoolean(KEY_PENDING_AP2, false),
+                    rc = p.getString(KEY_PENDING_RC, "").orEmpty(),
                 )
             }
         }
@@ -527,6 +609,7 @@ class MainActivity : Activity() {
                 putExtra(CaptureService.EXTRA_PORT, pending.port)
                 putExtra(CaptureService.EXTRA_TARGET_NAME, pending.name)
                 putExtra(CaptureService.EXTRA_DLNA_CONTROL, pending.control)
+                putExtra(CaptureService.EXTRA_DLNA_RC, pending.rc)
                 putExtra(CaptureService.EXTRA_AP2, pending.ap2)
                 putExtra(CaptureService.EXTRA_MUTE, prefs.getBoolean(KEY_MUTE, true))
                 putExtra(CaptureService.EXTRA_KEEP_AWAKE, prefs.getBoolean(KEY_KEEP_AWAKE, true))
@@ -552,6 +635,63 @@ class MainActivity : Activity() {
     private fun stopOnly() {
         startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
         announce("正在停止。日志不会清空，需要时点分享日志")
+    }
+
+    /** 全通道连接前检查无线调试开关：关闭则提示、不启动服务；开启才拉起采集。
+     *  直接读系统开关 adb_wifi_enabled，比 mDNS 探测可靠（关闭后 mDNS 广播可能残留导致误判）。 */
+    private fun startAllChannelWithCheck(intent: Intent, waitingMsg: String) {
+        val adbWifiOn = try {
+            Settings.Global.getInt(contentResolver, "adb_wifi_enabled", 0) == 1
+        } catch (e: Exception) {
+            false
+        }
+        if (!adbWifiOn) {
+            Logger.w("Activity", "连接前检查：无线调试未开启")
+            showTip("无线调试未开启。请在开发者选项打开「无线调试」开关后重试。")
+            announce("无线调试未开启，请在开发者选项打开无线调试开关后重试")
+            return
+        }
+        startForegroundService(intent)
+        announce(waitingMsg)
+    }
+
+    /** 全通道生效条件：勾选且已完成无线调试配对 */
+    private fun allChannelEnabled(): Boolean =
+        getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ALL_CHANNEL, false) && WirelessAdb.isPaired(this)
+
+    private fun updateAdbStatus() {
+        val paired = WirelessAdb.isPaired(this)
+        val text = when {
+            !paired -> "无线调试：未配对。勾选全通道会引导完成一次配对。"
+            allChannelCheck.isChecked -> "无线调试：已配对，全通道转发已开启。"
+            else -> "无线调试：已配对。勾选全通道即可捕获全部声音。"
+        }
+        if (adbStatusView.text.toString() != text) adbStatusView.text = text
+    }
+
+    /** 引导首次配对：拉起配对服务（通知栏输入配对码）并跳转开发者选项 */
+    private fun startPairingFlow() {
+        AlertDialog.Builder(this)
+            .setTitle("配对无线调试（仅首次）")
+            .setMessage(
+                "全通道转发需要无线调试授权，配对一次永久有效：\n" +
+                "1. 在开发者选项里打开「无线调试」开关；\n" +
+                "2. 点「使用配对码配对设备」，听读屏播报的 6 位配对码，弹窗保持开着；\n" +
+                "3. 下拉通知栏，找到本应用通知，点其中的「输入配对码」按钮（不是点通知正文），输入 6 位码并发送。\n" +
+                "配对成功后返回应用，会自动开启全通道转发。"
+            )
+            .setPositiveButton("去设置") { _, _ ->
+                AdbPairingService.start(this)
+                try {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                } catch (e: Exception) {
+                    Logger.w("Activity", "打开开发者选项失败：" + e.message)
+                    openAppDetails()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+        announce("配对无线调试：打开无线调试，点使用配对码配对设备，再下拉通知栏输入配对码")
     }
 
     private fun shareLogsAndClear() {

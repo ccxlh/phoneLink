@@ -27,6 +27,10 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import java.io.DataInputStream
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 
 enum class CaptureState { IDLE, CONNECTING, STREAMING, STOPPED }
@@ -43,16 +47,22 @@ class CaptureService : Service() {
         const val EXTRA_MODE = "mode"
         const val EXTRA_TARGET_NAME = "targetName"
         const val EXTRA_DLNA_CONTROL = "dlnaControl"
+        const val EXTRA_DLNA_RC = "dlnaRc"
         const val EXTRA_AP2 = "ap2"
+        const val EXTRA_ALL_CHANNEL = "allChannel"
 
         const val MODE_PC = "pc"
         const val MODE_DLNA = "dlna"
         const val MODE_AIRPLAY = "airplay"
 
         const val ACTION_STOP = "caileinet.audiolink.STOP"
+        const val ACTION_VOL_UP = "caileinet.audiolink.VOL_UP"
+        const val ACTION_VOL_DOWN = "caileinet.audiolink.VOL_DOWN"
         const val EXTRA_STOP_REASON = "stopReason"
         const val CHANNEL_ID = "capture"
         const val NOTIF_ID = 1001
+        /** 每次连接时限：2 小时，到时先恢复音量再断开并释放防锁屏 */
+        const val SESSION_LIMIT_MS = 2L * 60 * 60 * 1000
 
         @Volatile var state: CaptureState = CaptureState.IDLE
             private set
@@ -63,6 +73,9 @@ class CaptureService : Service() {
         /** PC 墙钟减手机墙钟，毫秒 */
         @Volatile var clockOffsetMs: Long = 0
             private set
+        /** 全通道（无线调试 REMOTE_SUBMIX）模式生效中：息屏/锁屏不停止 */
+        @Volatile var allChannelActive: Boolean = false
+            private set
     }
 
     private var projection: MediaProjection? = null
@@ -72,7 +85,16 @@ class CaptureService : Service() {
     private var mode = MODE_PC
     private var targetName = ""
     private var dlnaControl = ""
+    private var dlnaRc = ""
     private var ap2 = false
+    /** 通知栏音量面板当前值 0-100 */
+    @Volatile private var volumePercent = 100
+    /** true=调接收端音量（DLNA RenderingControl / AirPlay SET_PARAMETER）；false=发送端软件增益 */
+    @Volatile private var volumeReceiverControl = false
+    /** 用户已手动调过音量：初始音量读取不得再覆盖面板值 */
+    @Volatile private var volumeUserAdjusted = false
+    /** 音量命令串行执行：连点加减时保证按点击顺序到达设备，且不会无限开线程 */
+    private val volumeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var keepAwakeView: View? = null
@@ -84,6 +106,8 @@ class CaptureService : Service() {
     private val stopGuard = AtomicBoolean(false)
     @Volatile private var lastEnforceMs = 0L
     private var virtualDisplay: android.hardware.display.VirtualDisplay? = null
+    /** 全通道模式资源回收：关闭本地套接字与 ADB shell 流 */
+    private var wirelessClose: (() -> Unit)? = null
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
@@ -127,6 +151,12 @@ class CaptureService : Service() {
         handler.postDelayed(muteRetryTask, 2000)
     }
 
+    /** 2 小时连接时限：到时 stopAll 统一先恢复音量、断开传输、释放防锁屏悬浮窗与唤醒锁。 */
+    private val sessionTimeoutTask = Runnable {
+        Logger.i("Service", "连接已达 2 小时时限，自动断开")
+        stopAll("连接已达 2 小时时限，自动断开")
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             stopAll("投影被系统停止")
@@ -142,11 +172,31 @@ class CaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "用户停止"
-            stopAll(reason)
+            if (!running) {
+                // 进程被杀后旧通知按钮经 startForegroundService 拉起服务：必须先 startForeground
+                // 再退出，否则系统抛 ForegroundServiceDidNotStartInTimeException。无投影令牌，用 specialUse 类型。
+                startForegroundCompat("未在串流", allChannel = true)
+                stopForegroundCompat()
+                stopSelf()
+            } else {
+                stopAll(reason)
+            }
+            return START_NOT_STICKY
+        }
+        // 通知栏音量面板加减按钮：仅串流中生效，不播报
+        if (intent?.action == ACTION_VOL_UP || intent?.action == ACTION_VOL_DOWN) {
+            if (running && state == CaptureState.STREAMING) {
+                adjustVolume(if (intent.action == ACTION_VOL_UP) 5 else -5)
+            } else if (!running) {
+                startForegroundCompat("未在串流", allChannel = true)
+                stopForegroundCompat()
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
 
-        if (intent == null || !intent.hasExtra(EXTRA_RESULT_DATA)) {
+        val allChannel = intent?.getBooleanExtra(EXTRA_ALL_CHANNEL, false) ?: false
+        if (intent == null || (!allChannel && !intent.hasExtra(EXTRA_RESULT_DATA))) {
             Logger.w("Service", "启动缺少投影令牌，恢复音量后退出")
             VolumeGuard.restore(this, "服务被重启但无令牌")
             state = CaptureState.IDLE
@@ -169,8 +219,24 @@ class CaptureService : Service() {
         mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_PC
         targetName = intent.getStringExtra(EXTRA_TARGET_NAME) ?: ""
         dlnaControl = intent.getStringExtra(EXTRA_DLNA_CONTROL) ?: ""
+        dlnaRc = intent.getStringExtra(EXTRA_DLNA_RC) ?: ""
         ap2 = intent.getBooleanExtra(EXTRA_AP2, false)
         val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
+
+        startForegroundCompat("正在连接 $displayName", allChannel)
+        state = CaptureState.CONNECTING
+        status = "正在连接 $displayName"
+        muteStatus = ""
+        Logger.i("Service", "启动 模式=$mode 目标=$displayName($host:$port) 全通道=$allChannel 连接后静音=$muteOnConnect")
+
+        if (allChannel) {
+            allChannelActive = true
+            acquireLocks()
+            beginWirelessCapture(host, port)
+            handler.post(heartbeatTask)
+            return START_NOT_STICKY
+        }
+
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -178,13 +244,6 @@ class CaptureService : Service() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(EXTRA_RESULT_DATA)
         }
-
-        startForegroundCompat("正在连接 $displayName")
-        state = CaptureState.CONNECTING
-        status = "正在连接 $displayName"
-        muteStatus = ""
-        Logger.i("Service", "启动 模式=$mode 目标=$displayName($host:$port) 连接后静音=$muteOnConnect")
-
         if (resultData == null) {
             stopAll("投影数据缺失")
             return START_NOT_STICKY
@@ -251,111 +310,208 @@ class CaptureService : Service() {
             rec.startRecording()
             Logger.i("Capture", "采集开始 ${sampleRate}Hz/2ch/16bit，最小缓冲 $minBuf，实际 $bufferBytes")
 
-            val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
-            val onConnectedCb: (Long) -> Unit = { pcClockMs ->
-                // 统一投递到主线程，与 stopAll 串行执行，彻底消除跨线程竞态；
-                // 停止已发起时不再二次静音/改状态，避免把刚恢复的音量又压回 0
-                handler.post {
-                    if (!running) return@post
-                    clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
-                    if (pcClockMs > 0) {
-                        Logger.i("Sync", "PC 墙钟 $pcClockMs，手机 ${System.currentTimeMillis()}，差值 ${clockOffsetMs}ms")
-                    }
-                    if (muteOnConnect) {
-                        when (VolumeGuard.mute(this)) {
-                            VolumeGuard.MuteResult.MUTED -> {
-                                muteStatus = "已静音本机"
-                                lastEnforceMs = SystemClock.elapsedRealtime()
-                                startVolumeGuard()
-                            }
-                            VolumeGuard.MuteResult.ALREADY_SILENT -> {
-                                muteStatus = "本机原本静音"
-                            }
-                            VolumeGuard.MuteResult.FAILED -> {
-                                muteStatus = "静音失败，自动重试中"
-                                startMuteRetry()
-                            }
-                        }
-                    } else {
-                        muteStatus = "未静音（手动关闭）"
-                    }
-                    if (keepAwakeRequested) acquireScreenLock()
-                    state = CaptureState.STREAMING
-                    status = "已连接 $displayName"
-                    updateNotification("$status，$muteStatus")
-                    AlarmScheduler.schedule(this)
-                }
+            startTransportAndCapture(host, port, muteOnConnect, allChannel = false) { buf ->
+                rec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
             }
-            // 断线回调同样投递主线程，保证 stopAll 全部在主线程串行执行
-            val transport: AudioTransport = when (mode) {
-                MODE_DLNA -> DlnaSender(host, port, dlnaControl, displayName, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
-                MODE_AIRPLAY -> if (ap2) {
-                    AirPlay2Sender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
-                } else {
-                    RaopSender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
-                }
-                else -> UdpSender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
-            }
-            sender = transport
-            // 必须先置 running 再启动传输：设备响应快时连接回调不能因 running 仍为 false 被丢弃
-            running = true
-            transport.start()
-
-            captureThread = Thread({
-                val buf = ByteArray(frameBytes)
-                var readErrors = 0
-                var lastReadMs = 0L
-                var maxReadGapMs = 0L
-                var gapOver20 = 0
-                var readsInWindow = 0
-                var lastReportMs = SystemClock.elapsedRealtime()
-                while (running) {
-                    val n = try {
-                        rec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
-                    } catch (e: Exception) {
-                        if (running) Logger.e("Capture", "读取失败", e)
-                        -1
-                    }
-                    if (n > 0) {
-                        val nowMs = SystemClock.elapsedRealtime()
-                        if (lastReadMs != 0L) {
-                            val gap = nowMs - lastReadMs
-                            if (gap > 20) gapOver20++
-                            if (gap > maxReadGapMs) maxReadGapMs = gap
-                        }
-                        lastReadMs = nowMs
-                        readsInWindow++
-                        transport.sendAudio(buf, n)
-                        readErrors = 0
-                        if (nowMs - lastReportMs >= 2000) {
-                            Logger.i(
-                                "Capture",
-                                "读取 ${readsInWindow} 次/2s 间隔超20ms ${gapOver20} 次 最大间隔 ${maxReadGapMs}ms"
-                            )
-                            readsInWindow = 0
-                            gapOver20 = 0
-                            maxReadGapMs = 0
-                            lastReportMs = nowMs
-                        }
-                    } else if (n < 0) {
-                        readErrors++
-                        if (readErrors == 1 || readErrors % 50 == 0) {
-                            Logger.w("Capture", "读取返回 $n（累计 $readErrors 次）")
-                        }
-                        try {
-                            Thread.sleep(20)
-                        } catch (_: InterruptedException) {
-                            // 停止时 interrupt 唤醒，退出循环
-                        }
-                    }
-                }
-            }, "dbao-capture").apply { priority = Thread.MAX_PRIORITY }
-            captureThread?.start()
-
         } catch (e: Exception) {
             Logger.e("Service", "启动采集失败", e)
             stopAll("启动失败：" + (e.message ?: ""))
         }
+    }
+
+    /**
+     * 全通道采集：经内置无线调试拉起 UID 2000 的 ShellAudioServer（REMOTE_SUBMIX），
+     * 本机 127.0.0.1 套接字回收 PCM。免投屏授权、本机原生静音、锁屏不断。
+     * 网络/ADB 操作放后台线程，避免主线程 ANR。
+     */
+    private fun beginWirelessCapture(host: String, port: Int) {
+        Thread {
+            var server: ServerSocket? = null
+            var handle: WirelessAdb.ShellHandle? = null
+            try {
+                val connectPort = WirelessAdb.discoverPort(this, pairing = false, timeoutMs = 4000)
+                if (connectPort == null) {
+                    handler.post { stopAll("无线调试未开启，请在开发者选项打开「无线调试」开关后重试") }
+                    return@Thread
+                }
+                val sampleRate = if (mode == MODE_AIRPLAY) 44100 else Protocol.SAMPLE_RATE
+                val frameBytes = if (mode == MODE_AIRPLAY) 352 * 4 else Protocol.FRAME_BYTES
+                val srv = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 12000 }
+                server = srv
+                val token = WirelessAdb.randomToken()
+                handle = WirelessAdb.launchShellServer(this, connectPort, srv.localPort, token, sampleRate, frameBytes)
+                val client = srv.accept()
+                client.tcpNoDelay = true
+                val ins = DataInputStream(client.getInputStream())
+                val line = ins.readLine()
+                if (line != token) {
+                    try { client.close() } catch (_: Exception) {}
+                    handle.close()
+                    srv.close()
+                    handler.post { stopAll("全通道采集进程鉴权失败") }
+                    return@Thread
+                }
+                Logger.i("Capture", "全通道采集已建立 ${sampleRate}Hz/2ch/16bit（REMOTE_SUBMIX）")
+                val h = handle
+                handler.post {
+                    // 启动期间用户可能已停止：state 不再是 CONNECTING 则放弃并回收
+                    if (state != CaptureState.CONNECTING) {
+                        try { client.close() } catch (_: Exception) {}
+                        try { srv.close() } catch (_: Exception) {}
+                        h.close()
+                        return@post
+                    }
+                    wirelessClose = {
+                        try { client.close() } catch (_: Exception) {}
+                        try { srv.close() } catch (_: Exception) {}
+                        h.close()
+                    }
+                    startTransportAndCapture(host, port, muteOnConnect = false, allChannel = true) { buf ->
+                        readFully(ins, buf)
+                    }
+                }
+            } catch (e: Exception) {
+                Logger.e("Service", "全通道启动失败", e)
+                try { handle?.close() } catch (_: Exception) {}
+                try { server?.close() } catch (_: Exception) {}
+                handler.post { stopAll("全通道启动失败：" + (e.message ?: "")) }
+            }
+        }.start()
+    }
+
+    /** 读满整帧，保证绝对帧对齐；EOF 返回 -1。 */
+    private fun readFully(ins: InputStream, buf: ByteArray): Int {
+        var off = 0
+        while (off < buf.size) {
+            val n = ins.read(buf, off, buf.size - off)
+            if (n < 0) return if (off == 0) -1 else off
+            off += n
+        }
+        return off
+    }
+
+    /**
+     * 建立传输并启动采集循环。投影与全通道共用：
+     * readFrame 抽象采集源（AudioRecord.read 或套接字 readFully）。
+     * 全通道模式不软件静音（REMOTE_SUBMIX 已原生静音）、不加常亮悬浮窗、不排音量恢复。
+     */
+    private fun startTransportAndCapture(
+        host: String,
+        port: Int,
+        muteOnConnect: Boolean,
+        allChannel: Boolean,
+        readFrame: (ByteArray) -> Int,
+    ) {
+        val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
+        val onConnectedCb: (Long) -> Unit = { pcClockMs ->
+            // 统一投递到主线程，与 stopAll 串行执行，彻底消除跨线程竞态；
+            // 停止已发起时不再二次静音/改状态，避免把刚恢复的音量又压回 0
+            handler.post {
+                if (!running) return@post
+                clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
+                if (pcClockMs > 0) {
+                    Logger.i("Sync", "PC 墙钟 $pcClockMs，手机 ${System.currentTimeMillis()}，差值 ${clockOffsetMs}ms")
+                }
+                if (allChannel) {
+                    muteStatus = "全通道模式，本机自动静音"
+                } else if (muteOnConnect) {
+                    when (VolumeGuard.mute(this)) {
+                        VolumeGuard.MuteResult.MUTED -> {
+                            muteStatus = "已静音本机"
+                            lastEnforceMs = SystemClock.elapsedRealtime()
+                            startVolumeGuard()
+                        }
+                        VolumeGuard.MuteResult.ALREADY_SILENT -> {
+                            muteStatus = "本机原本静音"
+                        }
+                        VolumeGuard.MuteResult.FAILED -> {
+                            muteStatus = "静音失败，自动重试中"
+                            startMuteRetry()
+                        }
+                    }
+                } else {
+                    muteStatus = "未静音（手动关闭）"
+                }
+                if (!allChannel && keepAwakeRequested) acquireScreenLock()
+                state = CaptureState.STREAMING
+                status = "已连接 $displayName"
+                initVolumePanel()
+                updateNotification("$status，$muteStatus")
+                if (!allChannel) AlarmScheduler.schedule(this)
+                // 每次连接成功开始记时，2 小时后自动断开（先恢复音量、释放防锁屏）
+                handler.removeCallbacks(sessionTimeoutTask)
+                handler.postDelayed(sessionTimeoutTask, SESSION_LIMIT_MS)
+                Logger.i("Service", "连接成功，启动 2 小时连接时限计时")
+            }
+        }
+        // 断线回调同样投递主线程，保证 stopAll 全部在主线程串行执行
+        val transport: AudioTransport = when (mode) {
+            MODE_DLNA -> DlnaSender(host, port, dlnaControl, dlnaRc.ifBlank { null }, displayName, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
+            MODE_AIRPLAY -> if (ap2) {
+                AirPlay2Sender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
+            } else {
+                RaopSender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
+            }
+            else -> UdpSender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
+        }
+        sender = transport
+        // 必须先置 running 再启动传输：设备响应快时连接回调不能因 running 仍为 false 被丢弃
+        running = true
+        transport.start()
+
+        captureThread = Thread({
+            val buf = ByteArray(if (mode == MODE_AIRPLAY) 352 * 4 else Protocol.FRAME_BYTES)
+            var readErrors = 0
+            var lastReadMs = 0L
+            var maxReadGapMs = 0L
+            var gapOver20 = 0
+            var readsInWindow = 0
+            var lastReportMs = SystemClock.elapsedRealtime()
+            while (running) {
+                val n = try {
+                    readFrame(buf)
+                } catch (e: Exception) {
+                    if (running) Logger.e("Capture", "读取失败", e)
+                    -1
+                }
+                if (n > 0) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (lastReadMs != 0L) {
+                        val gap = nowMs - lastReadMs
+                        if (gap > 20) gapOver20++
+                        if (gap > maxReadGapMs) maxReadGapMs = gap
+                    }
+                    lastReadMs = nowMs
+                    readsInWindow++
+                    // 软件音量：接收端不支持音量服务时（PC/旧RAOP/无RenderingControl的DLNA），按比例缩放 PCM
+                    val p = volumePercent
+                    if (!volumeReceiverControl && p < 100) applyGain(buf, n, p)
+                    transport.sendAudio(buf, n)
+                    readErrors = 0
+                    if (nowMs - lastReportMs >= 2000) {
+                        Logger.i(
+                            "Capture",
+                            "读取 ${readsInWindow} 次/2s 间隔超20ms ${gapOver20} 次 最大间隔 ${maxReadGapMs}ms"
+                        )
+                        readsInWindow = 0
+                        gapOver20 = 0
+                        maxReadGapMs = 0
+                        lastReportMs = nowMs
+                    }
+                } else if (n < 0) {
+                    readErrors++
+                    if (readErrors == 1 || readErrors % 50 == 0) {
+                        Logger.w("Capture", "读取返回 $n（累计 $readErrors 次）")
+                    }
+                    try {
+                        Thread.sleep(20)
+                    } catch (_: InterruptedException) {
+                        // 停止时 interrupt 唤醒，退出循环
+                    }
+                }
+            }
+        }, "dbao-capture").apply { priority = Thread.MAX_PRIORITY }
+        captureThread?.start()
     }
 
     /** 连接期间守护媒体音量：被外部改回非零就立即压回 0。 */
@@ -403,10 +559,12 @@ class CaptureService : Service() {
         // 原子守卫：主线程与传输线程可能同时触发停止，避免双重释放
         if (!stopGuard.compareAndSet(false, true)) return
         running = false
+        allChannelActive = false
 
         Logger.i("Service", "停止：$reason")
 
         handler.removeCallbacks(heartbeatTask)
+        handler.removeCallbacks(sessionTimeoutTask)
         muteRetryActive = false
         handler.removeCallbacks(muteRetryTask)
         stopVolumeGuard()
@@ -416,6 +574,13 @@ class CaptureService : Service() {
         record = null
         try {
             if (rec != null && rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
+        } catch (_: Exception) {
+        }
+        // 全通道：关闭套接字与 ADB shell 流，解除采集线程的 socket 阻塞并终止 ShellAudioServer
+        val wc = wirelessClose
+        wirelessClose = null
+        try {
+            wc?.invoke()
         } catch (_: Exception) {
         }
 
@@ -484,6 +649,7 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         stopAll("服务销毁")
+        volumeExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -593,16 +759,125 @@ class CaptureService : Service() {
             .build()
     }
 
-    private fun startForegroundCompat(text: String) {
+    private fun startForegroundCompat(text: String, allChannel: Boolean) {
         val notification = buildNotification(text)
-        startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        val type = if (allChannel) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        startForeground(NOTIF_ID, notification, type)
     }
 
     private fun updateNotification(text: String) {
         try {
-            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+            if (state == CaptureState.STREAMING) {
+                getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildVolumeNotification(text))
+            } else {
+                getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+            }
         } catch (_: Exception) {
         }
+    }
+
+    // ------------------------------ 通知栏音量面板 ------------------------------
+
+    /** 连接成功后初始化音量面板：能调接收端就调接收端，否则用发送端软件增益。 */
+    private fun initVolumePanel() {
+        volumeReceiverControl = when {
+            mode == MODE_DLNA -> dlnaRc.isNotBlank()
+            mode == MODE_AIRPLAY -> ap2
+            else -> false
+        }
+        // AirPlay 握手固定发 -15dB，对应面板 75%；其余从 100% 起
+        volumePercent = if (mode == MODE_AIRPLAY && ap2) 75 else 100
+        volumeUserAdjusted = false
+        Logger.i("Volume", "音量面板就绪 初始 $volumePercent% 接收端控制=$volumeReceiverControl")
+        if (mode == MODE_DLNA && volumeReceiverControl) {
+            // 读音箱真实音量作为初始值（网络操作放后台线程）
+            val s = sender
+            volumeExecutor.execute {
+                val v = try { (s as? DlnaSender)?.getVolume() } catch (_: Exception) { null }
+                if (v != null) handler.post {
+                    if (running && state == CaptureState.STREAMING && !volumeUserAdjusted) {
+                        volumePercent = v.coerceIn(0, 100)
+                        updateNotification("$status，$muteStatus")
+                        Logger.i("Volume", "读到音箱当前音量 $volumePercent%")
+                    }
+                }
+            }
+        }
+    }
+
+    /** 面板加减：步进 5%（AirPlay 合 3dB）。不播报；失败回退面板值。 */
+    private fun adjustVolume(delta: Int) {
+        val old = volumePercent
+        val new = (old + delta).coerceIn(0, 100)
+        if (new == old) return
+        volumeUserAdjusted = true
+        volumePercent = new
+        updateNotification("$status，$muteStatus")
+        Logger.i("Volume", "面板音量 $old → $new（接收端控制=$volumeReceiverControl）")
+        if (!volumeReceiverControl) return // 软件增益在采集循环即时生效
+        val s = sender
+        volumeExecutor.execute {
+            val ok = try {
+                when (s) {
+                    is DlnaSender -> s.setVolume(new)
+                    is AirPlay2Sender -> s.setVolumeDb(percentToDb(new))
+                    else -> true
+                }
+            } catch (_: Exception) { false }
+            if (!ok) handler.post {
+                if (running && volumePercent == new) {
+                    volumePercent = old
+                    updateNotification("$status，$muteStatus")
+                }
+                Logger.w("Volume", "接收端音量设置失败，面板回退 $old%")
+            }
+        }
+    }
+
+    /** 面板百分比 → AirPlay 分贝：0=-144（静音），其余线性映射 -60..0，75%=-15dB 与握手初值一致 */
+    private fun percentToDb(p: Int): Double = if (p <= 0) -144.0 else -60.0 + p * 0.6
+
+    /** 16bit 小端 PCM 按百分比原地缩放（p<100 只会衰减，不会溢出） */
+    private fun applyGain(buf: ByteArray, n: Int, p: Int) {
+        var i = 0
+        while (i + 1 < n) {
+            val sample = (buf[i].toInt() and 0xFF) or (buf[i + 1].toInt() shl 8)
+            val v = sample * p / 100
+            buf[i] = (v and 0xFF).toByte()
+            buf[i + 1] = (v shr 8).toByte()
+            i += 2
+        }
+    }
+
+    /** 串流中的常驻通知：标准标题 + 自定义音量行（减 / 进度条 / 百分比 / 加），保留停止动作。 */
+    private fun buildVolumeNotification(text: String): Notification {
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val views = android.widget.RemoteViews(packageName, R.layout.notif_volume)
+        views.setTextViewText(R.id.vol_text, "$volumePercent%")
+        views.setProgressBar(R.id.vol_progress, 100, volumePercent, false)
+        views.setContentDescription(R.id.vol_progress, "当前音量百分之$volumePercent")
+        views.setOnClickPendingIntent(
+            R.id.btn_minus,
+            PendingIntent.getForegroundService(this, 3, Intent(this, CaptureService::class.java).setAction(ACTION_VOL_DOWN), flags)
+        )
+        views.setOnClickPendingIntent(
+            R.id.btn_plus,
+            PendingIntent.getForegroundService(this, 4, Intent(this, CaptureService::class.java).setAction(ACTION_VOL_UP), flags)
+        )
+        val stopPending = PendingIntent.getService(
+            this, 2, Intent(this, CaptureService::class.java).setAction(ACTION_STOP), flags
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("手机音频转发")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setOngoing(true)
+            .setStyle(Notification.DecoratedCustomViewStyle())
+            .setCustomContentView(views)
+            .setCustomBigContentView(views)
+            .addAction(Notification.Action.Builder(null, "停止", stopPending).build())
+            .build()
     }
 
     private fun stopForegroundCompat() {

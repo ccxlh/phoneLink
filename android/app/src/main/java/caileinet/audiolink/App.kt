@@ -31,6 +31,11 @@ class App : Application() {
 
                     // 灭屏后系统会停止媒体投影，这里先主动收尾，保证音量一定恢复
                     if (action == Intent.ACTION_SCREEN_OFF) {
+                        // 全通道（无线调试 REMOTE_SUBMIX）模式不依赖投影，息屏/锁屏持续转发，不停止
+                        if (CaptureService.allChannelActive) {
+                            Logger.i("App", "屏幕关闭，全通道模式持续转发，不停止")
+                            return
+                        }
                         Logger.i("App", "收到屏幕关闭，连接状态 " + CaptureService.state)
                         val s = CaptureService.state
                         if (s == CaptureState.STREAMING || s == CaptureState.CONNECTING) {

@@ -1,0 +1,213 @@
+# PhoneAudioLink 免 Root / 免装 Shizuku：内置无线调试全通道音频抓取（含无障碍通道）完整方案
+
+---
+
+## 一、真机 USB 调试实测验证结论（OPPO PME110 / Android 17 API 37）
+
+已在当前连接的 OPPO PME110（Android 17，SDK 37，已开启保益悦听无障碍读屏）上通过 `adb shell app_process`（`com.android.shell`，UID 2000）完成了端到端实测验证，结论如下：
+
+1. **权限确认**：`com.android.shell`（UID 2000）默认已授予 `CAPTURE_AUDIO_OUTPUT`、`MODIFY_AUDIO_ROUTING`、`READ_CLIPBOARD_IN_BACKGROUND`。
+2. **采集方式实测对比（决定核心选型）**：
+   - ✅ **`MediaRecorder.AudioSource.REMOTE_SUBMIX`（配合 `FakeContext` 伪造 `com.android.shell` + `AttributionSource`）**：
+     - **48000Hz 立体声（PC / DLNA）**：
+       - `USAGE_MEDIA`（440Hz 测试音）：`peak=4058, rms=2121.8, estFreq=440Hz` → **成功捕获**
+       - **`USAGE_ASSISTANCE_ACCESSIBILITY`（880Hz 无障碍测试音）**：`peak=2720, rms=1334.9, estFreq=880Hz` → **成功捕获**
+       - `USAGE_NOTIFICATION`（1320Hz 通知测试音）：`peak=2558, rms=738.6` → **成功捕获**
+     - **44100Hz 立体声（AirPlay 1 / AirPlay 2）**：
+       - **`USAGE_ASSISTANCE_ACCESSIBILITY`（880Hz 无障碍测试音）**：`peak=2832, rms=1575.5` → **成功捕获**
+     - 无需反射任何隐藏 `AudioPolicy` API，全部走公开 `AudioRecord.Builder` + `REMOTE_SUBMIX`，采集启动即自动把系统输出路由到虚拟设备（本机原生静音），且**手动锁屏不中断**。
+   - ❌ **`AudioPolicy + AudioMix`（`LOOP_BACK_RENDER`）实测踩坑**：
+     - 若开启 `allowPrivilegedPlaybackCapture(true)`，Android 17 强制报错 `sample rate 48000 can not be over 16000kHz`（限死 ≤16kHz）；
+     - 若不开启该标志，虽可跑 48000Hz 立体声，但实测 `USAGE_MEDIA` 有声、`USAGE_ASSISTANCE_ACCESSIBILITY` 为纯静音（`peak=0`），被系统播放捕获策略过滤。
+3. **最终采集选型**：**必须以 `REMOTE_SUBMIX` 作为核心采集引擎**，既支持 48kHz（PC/DLNA）又支持 44.1kHz（AirPlay 1/2），无损捕获媒体 + 游戏 + 无障碍读屏 + 系统提示音，零隐藏 `AudioPolicy` 依赖。
+
+---
+
+## 二、关于「不切后台配对无线调试」与「剪贴板监控方案」可行性评估
+
+### 1. 为何「后台监控剪贴板」方案不可行？
+- **Android 10（API 29）起系统硬限制**：后台应用（既无窗口输入焦点、也不是当前输入法）无法读取剪贴板，`ClipboardManager.getPrimaryClip()` 返回 `null`，`OnPrimaryClipChangedListener` 也不会向后台应用派发内容（实测中只有 UID 2000 的 `shell` 才有 `READ_CLIPBOARD_IN_BACKGROUND`，普通第三方 App 在配对前还没有 `shell` 权限，无法绕过）。
+- **额外风险**：
+  - 系统「使用配对码配对设备」弹窗内的 6 位数字在多数 ROM 上不可直接长按选中复制（仅部分读屏支持「复制焦点文本」）；
+  - 即便用悬浮窗临时抢焦点去读剪贴板，在 OPPO ColorOS / 荣耀 MagicOS 上抢走设置弹窗焦点容易导致弹窗关闭、配对码立即刷新。
+
+### 2. 推荐落地方案：**通知栏 `RemoteInput` 直接回复（Shizuku / LADB 同款，全机型通用、绝对不切后台）**
+- **为什么 100% 满足「不切后台、配对码不变」**：
+  - 下拉系统通知栏属于 SystemUI 顶层抽屉，**底下的「开发者选项 → 无线调试 → 使用配对码配对设备」弹窗不会切后台、不会关闭、6 位配对码不会变化**；
+  - 完美兼容读屏用户：用户听到读屏播报 6 位配对码（或用读屏复制配对码到剪贴板），下拉通知栏点「输入配对码」，直接键盘输入或**直接粘贴**（此时输入框有合法焦点，粘贴 100% 生效），点发送即刻完成配对！
+  - 不需要剪贴板后台权限、不需要悬浮窗抢焦点，OPPO / 荣耀 / 小米 / 华为 / 原生 Android 11–17 全部稳定可用。
+
+---
+
+## 三、免装 Shizuku 整体架构设计
+
+### 系统数据流
+```text
+[首次配对（终身一次）]
+  用户点「去配对无线调试」
+    → App 启动 NsdManager 监听 _adb-tls-pairing._tcp + 发送带 RemoteInput 的配对通知 + 跳转开发者选项
+    → 用户在系统里点「无线调试 → 使用配对码配对设备」
+    → NsdManager 1 秒内自动发现本机配对端口（127.0.0.1:<pairingPort>）
+    → 用户下拉通知栏，在通知输入框填入/粘贴 6 位配对码并发送
+    → App 使用本地 RSA-2048 密钥 + TLS 1.3 + SPAKE2 与本机配对，密钥永久生效
+
+[日常一键转发（免配对码、免投屏弹窗、锁屏不断连）]
+  用户点「开始使用」（PC / DLNA / AirPlay 均适用）
+    → App 用 NsdManager 自动发现本机 _adb-tls-connect._tcp 端口
+    → App 经内置 ADB over TLS 客户端连上 127.0.0.1:<connectPort>
+    → App 监听本地 127.0.0.1 随机端口（带一次性 32 字节随机 Token 鉴权）
+    → 通过 ADB shell 执行一条命令拉起本应用 APK 内的采集进程（UID 2000）：
+         CLASSPATH=$(pm path caileinet.audiolink | cut -d: -f2) \
+           app_process / caileinet.audiolink.ShellAudioServer <port> <token> <sampleRate> <frameBytes>
+    → ShellAudioServer（UID 2000）创建 REMOTE_SUBMIX AudioRecord（48kHz 或 44.1kHz 立体声）
+    → ShellAudioServer 连回 127.0.0.1:<port>，先发 Token 校验，再持续写入原始 PCM 字节流
+    → CaptureService 精确按 frameBytes 读满整帧，送入现有 AudioTransport（UDP / DLNA / AirPlay 1/2）
+```
+
+> **核心优势**：`app_process` 直接从已安装的本应用 APK 加载 `ShellAudioServer` 类，**不需要额外释放/推送任何外部 dex 或二进制文件**；下游所有传输协议（PC UDP、DLNA、AirPlay 1、AirPlay 2）**一行不改、100% 复用**。
+
+---
+
+## 四、模块清单与详细实现设计
+
+### 模块 1：内置无线调试 ADB 客户端（`adb/` 目录，免装 Shizuku 核心）
+建议引入纯 Kotlin/Java 开源库或精简移植，避免从零手写 TLS 导出密钥与 SPAKE2：
+- **依赖选型（二选一）**：
+  - **推荐 A**：引入纯 Kotlin 的 **`adb-kt`**（支持 Android 11+ `pairTls` SPAKE2 配对 + `connectTls` + `shell` 执行，无 native `.so`）；
+  - **备选 B**：参考 `Shizuku` 开源仓库的 `adb` 模块（`AdbPairingClient` + `AdbClient` + `AdbKey` + `AdbMdns`，基于 Android 原生 Conscrypt TLS 1.3 + BoringSSL/纯 Java SPAKE2，可控性最高，代码约 800 行）。
+- **核心类职责**：
+  1. `AdbKeyStore.kt`：首次启动生成 RSA-2048 密钥对与自签名 X.509 证书（复用项目已引入的 `org.bouncycastle:bcprov-jdk18on:1.78.1`），保存在应用私有目录 `files/adb_key/`（`MODE_PRIVATE`），标记 `paired = true` 持久化到 `SharedPreferences`。
+  2. `AdbMdnsDiscovery.kt`：复用 `NsdManager`（参考项目 `RaopDiscovery.kt` 的 API 34+ `registerServiceInfoCallback` 与旧版双分支），专门监听本机：
+     - `_adb-tls-pairing._tcp.`（配对阶段，过滤本机地址 `isLoopbackAddress` 或与 `NetUtil.localIpv4()` 一致）
+     - `_adb-tls-connect._tcp.`（连接阶段，自动拿到无线调试随机端口）
+  3. `AdbPairingService.kt`（`specialUse` 前台服务 + `RemoteInput` 通知）：
+     - 用户点击「去配对无线调试」时启动；
+     - 持续监听 `_adb-tls-pairing._tcp.`，一旦发现端口即更新通知文案为「已检测到配对窗口（端口 xxxx），请下拉输入 6 位配对码」；
+     - 提供 `Notification.Action` + `RemoteInput("key_pairing_code")`（输入法设为数字键盘）；
+     - 收到 `BroadcastReceiver` 回传的 6 位配对码后，在后台线程执行 TLS 1.3 + SPAKE2 配对；
+     - 成功：保存 `KEY_ADB_PAIRED = true`，更新通知为「无线调试配对成功，可返回应用直接连接」并自动停止配对服务；
+     - 失败：更新通知提示原因（如配对码错误或端口已刷新），允许直接再次在通知栏输入。
+  4. `WirelessAdbLauncher.kt`：
+     - 发现 `_adb-tls-connect._tcp.` 端口（超时 3 秒；若未发现则明确提示用户「请先在开发者选项中打开无线调试开关」）；
+     - 经 ADB over TLS 连接 `127.0.0.1:<connectPort>`；
+     - 执行 `shell` 命令启动 `ShellAudioServer`（**保持该 ADB shell 流打开作为存活心跳**，停止时关闭 shell 流并发送退出指令，防止残留孤儿进程）。
+
+### 模块 2：UID 2000 全通道音频采集端（`ShellAudioServer.kt`）
+该类直接写在 `caileinet.audiolink` 包下，随 APK 一同编译打包，通过 `app_process` 在 UID 2000 下运行：
+
+```kotlin
+// 关键实现骨架（已在 OPPO PME110 Android 17 上实测通过）
+object ShellAudioServer {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        // args: [port, token, sampleRate, frameBytes]
+        val port = args[0].toInt()
+        val token = args[1]
+        val sampleRate = args[2].toInt()
+        val frameBytes = args[3].toInt()
+
+        Looper.prepareMainLooper()
+        val ctx = createShellContext() // packageName/opPackageName="com.android.shell", AttributionSource(uid=2000)
+
+        var record: AudioRecord? = null
+        var socket: Socket? = null
+        try {
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT
+            )
+            record = AudioRecord.Builder()
+                .setContext(ctx) // Android 14-17 必需！否则报 UnsupportedOperationException
+                .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(maxOf(minBuf * 4, frameBytes * 20))
+                .build()
+            check(record.state == AudioRecord.STATE_INITIALIZED) { "REMOTE_SUBMIX 初始化失败" }
+
+            socket = Socket("127.0.0.1", port).apply { tcpNoDelay = true }
+            val out = BufferedOutputStream(socket.getOutputStream(), frameBytes * 4)
+            // 先发送 Token 鉴权（防止本机其他恶意进程连入）
+            out.write((token + "\n").toByteArray(Charsets.US_ASCII))
+            out.flush()
+
+            record.startRecording()
+            val buf = ByteArray(frameBytes)
+            while (!Thread.currentThread().isInterrupted) {
+                val n = record.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
+                if (n > 0) {
+                    out.write(buf, 0, n)
+                    out.flush()
+                } else if (n < 0) {
+                    break
+                }
+            }
+        } finally {
+            try { record?.stop() } catch (_: Exception) {}
+            try { record?.release() } catch (_: Exception) {}
+            try { socket?.close() } catch (_: Exception) {}
+            System.exit(0)
+        }
+    }
+}
+```
+
+> **实测验证要点**：
+> - `createShellContext()` 通过 `ActivityThread.systemMain().getSystemContext()` 包装 `ContextWrapper`，覆写 `getPackageName()` / `getOpPackageName()` 返回 `"com.android.shell"`，并覆写 `getAttributionSource()` 返回 `AttributionSource.Builder(Process.myUid()).setPackageName("com.android.shell").build()`。
+> - 一旦 `CaptureService` 停止并关闭本地 `ServerSocket` / 客户端连接，`out.write()` 立即触发 `SocketException (Broken pipe)`，进入 `finally` 释放 `AudioRecord` 并 `System.exit(0)`，手机扬声器在毫秒级恢复出声，**绝不残留静音**！
+
+### 模块 3：采集源抽象与 `CaptureService` 改造
+1. **新增 `AudioCaptureSource.kt` 接口**：
+   - `ProjectionAudioSource`：封装现有 `MediaProjection + VirtualDisplay + AudioPlaybackCapture`（作为未开启无线调试时的默认兜底）；
+   - `WirelessAdbAudioSource`：
+     - 绑定 `ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))`，生成随机 32 字节 hex `token`；
+     - 调用 `WirelessAdbLauncher` 通过本机无线调试启动 `ShellAudioServer`；
+     - `accept()`（超时 5 秒）并校验首行 `token`；
+     - `read(buf, 0, frameBytes)` 内部用 **`readFully`** 循环读满整帧（960B / 1408B），保证绝对帧对齐；
+     - `stop()` 关闭 `Socket`、`ServerSocket` 与 ADB shell 会话。
+2. **`CaptureService.kt` 改动**：
+   - `AndroidManifest.xml` 中 `CaptureService` 声明改为：
+     ```xml
+     android:foregroundServiceType="mediaProjection|specialUse"
+     ```
+     （补充 `<property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="通过无线调试捕获全通道音频并转发" />`）
+   - 无线调试模式下：
+     - 启动前台服务传 `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`（API < 34 用两参数 `startForeground`），**不需要投屏授权令牌**；
+     - `needsSoftwareMute = false`：不调用 `VolumeGuard.mute()`，也不启动 `startVolumeGuard()`（`REMOTE_SUBMIX` 已由系统原生静音本机外放，不会触发 OPPO 拒绝改音量，也绝不误锁无障碍音量）；
+     - `stopsOnScreenOff = false`：不添加常亮悬浮窗（省电防烧屏）。
+3. **`App.kt` 改动**：
+   - 收到 `ACTION_SCREEN_OFF` 时先判断 `if (CaptureService.stopsOnScreenOff)` 才发送 `ACTION_STOP`；无线调试模式下**息屏/手动锁屏后持续稳定转发**。
+
+### 模块 4：`MainActivity.kt` 交互与引导流程（读屏友好）
+在「PC连接」设置区新增（通用连接页自动沿用）：
+1. **勾选框**：「全通道转发（含无障碍读屏、锁屏不断连，需无线调试）」
+2. **状态栏与按钮**：
+   - 未配对时显示按钮：「配对无线调试（仅首次需要）」
+     - 点击后弹出简明 3 步说明并一键跳转开发者选项，同时拉起 `AdbPairingService` 常驻通知（带「输入配对码」直接回复框）；
+   - 已配对时显示「无线调试已配对」，同时保留「重新配对」入口；
+   - 点击「开始使用」或 DLNA/AirPlay 设备时：
+     - 若开启了全通道转发且已配对：直接检测本机无线调试连接端口 → 若开关已开，**跳过投屏弹窗直接开播**；若手机重启后系统自动关了无线调试开关，则弹出提示并一键跳转「开发者选项」让用户打开开关即可（**无需重新配对**）。
+
+---
+
+## 五、关键边界与防护清单
+
+1. **手机重启后的行为**：Android 安全策略会在每次重启后自动关闭「无线调试」开关，但**已配对的 RSA 密钥永久保留**。重启后用户只需点开「无线调试」开关，无需再次输入配对码。
+2. **必须连 Wi-Fi**：Android 11+ 系统仅在连接 Wi-Fi 时允许开启「无线调试」，而 `PhoneAudioLink` 本身就是 Wi-Fi 局域网转发工具，使用场景完全重合。
+3. **本机端口安全**：`CaptureService` 监听的本地 `ServerSocket` 严格绑定 `127.0.0.1`（不对外网/局域网暴露），且强制校验一次性随机 Token，防其他本机应用探测连接。
+4. **进程防孤儿**：
+   - 每次启动新 `ShellAudioServer` 前，若上次异常残留同名进程，可在 ADB shell 侧清理或靠管道断开立即 `System.exit(0)`；
+   - `ShellAudioServer` 内对 `System.in`（ADB shell stdin）开守护线程监听 `EOF`，一旦 App 崩溃导致 ADB 连接断开，即使 `Socket` 尚未报错也会在毫秒内主动释放 `AudioRecord` 并退出，**双保险杜绝手机扬声器残留无声**。
+5. **降级兼容**：用户若不想开无线调试，取消勾选「全通道转发」即可无缝退回现有 `MediaProjection` 媒体通道转发模式。
+
+---
+
+## 六、推荐开发落地顺序
+
+1. **阶段 1（抽象与采集端）**：抽取 `AudioCaptureSource` 接口并实现 `ShellAudioServer`（先用 USB `adb shell` 验证 `ShellAudioServer → 127.0.0.1 → CaptureService → PC/AirPlay` 端到端出声，确认媒体 + 读屏语音清晰、延迟与现有 PC 链路一致、锁屏不断流）。
+2. **阶段 2（内置 ADB over TLS 连接）**：接入无线调试连接客户端与 `AdbMdnsDiscovery`，实现在手机本地发现 `_adb-tls-connect._tcp` 并免电脑拉起 `ShellAudioServer`。
+3. **阶段 3（通知栏 `RemoteInput` 首次配对）**：实现 `AdbPairingService` + `_adb-tls-pairing._tcp` 自动发现 + 通知栏直接回复输入/粘贴 6 位配对码，在 OPPO / 荣耀真机实测「进入配对码弹窗 → 下拉通知栏填码 → 不切后台配对成功」完整闭环。
+4. **阶段 4（UI 与文档完善）**：接入 `MainActivity` 开关与读屏状态播报，更新 `README.md` 与 `docs/roadmap.md`。

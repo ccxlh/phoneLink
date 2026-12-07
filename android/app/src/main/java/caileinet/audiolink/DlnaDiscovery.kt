@@ -24,6 +24,8 @@ object DlnaDiscovery {
         val host: String,
         val port: Int,
         val controlPath: String,
+        /** RenderingControl 控制地址（音量服务），设备不支持时为 null */
+        val rcPath: String? = null,
     )
 
     private const val SSDP_ADDR = "239.255.255.250"
@@ -140,13 +142,22 @@ object DlnaDiscovery {
             val host = control.host ?: fallbackIp
             val port = if (control.port > 0) control.port else 80
             val path = (control.rawPath ?: "/") + (control.rawQuery?.let { "?$it" } ?: "")
-            return Device(parsed.name.ifBlank { "未命名设备" }, host, port, path)
+            val rcPath = parsed.rcUrl?.let { rc ->
+                try {
+                    val u = base.resolve(rc)
+                    val uPort = if (u.port > 0) u.port else 80
+                    val path = (u.rawPath ?: "/") + (u.rawQuery?.let { "?$it" } ?: "")
+                    // 音量服务与 AVTransport 不同主机/端口时保留完整地址，避免请求发错地方
+                    if (u.host == host && uPort == port) path else u.toString()
+                } catch (_: Exception) { null }
+            }
+            return Device(parsed.name.ifBlank { "未命名设备" }, host, port, path, rcPath)
         } finally {
             conn.disconnect()
         }
     }
 
-    private data class Description(val name: String, val controlUrl: String)
+    private data class Description(val name: String, val controlUrl: String, val rcUrl: String?)
 
     private fun parseDescription(xml: String): Description? {
         val parser = Xml.newPullParser()
@@ -156,6 +167,7 @@ object DlnaDiscovery {
         var serviceType = ""
         var controlUrl = ""
         var avControl: String? = null
+        var rcControl: String? = null
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
@@ -175,12 +187,15 @@ object DlnaDiscovery {
                     if (serviceType.contains("AVTransport") && controlUrl.isNotBlank()) {
                         avControl = controlUrl
                     }
+                    if (serviceType.contains("RenderingControl") && controlUrl.isNotBlank()) {
+                        rcControl = controlUrl
+                    }
                     inService = false
                 }
             }
             event = parser.next()
         }
         val control = avControl ?: return null
-        return Description(friendlyName, control)
+        return Description(friendlyName, control, rcControl)
     }
 }
