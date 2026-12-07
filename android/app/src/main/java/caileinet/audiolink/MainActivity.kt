@@ -23,6 +23,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 
 class MainActivity : Activity() {
@@ -61,6 +62,12 @@ class MainActivity : Activity() {
     private lateinit var dlnaButton: Button
     private lateinit var airplayButton: Button
     private lateinit var announcer: TextView
+    // 应用内音量条：连接成功后可用，断开禁用；滑条可拖动＋左右加减按钮
+    private lateinit var volMinus: Button
+    private lateinit var volSeek: SeekBar
+    private lateinit var volPlus: Button
+    private lateinit var volLabel: TextView
+    private var volumeSeekTracking = false
     private var announceToggle = false
     private var foundHost: String? = null
     private var foundPort = Protocol.PORT
@@ -101,6 +108,16 @@ class MainActivity : Activity() {
                 CaptureState.STREAMING -> "停止"
             }
             actionButton.contentDescription = actionButton.text
+            // 应用内音量条：仅串流中可用，断开禁用；用户拖动中不反向覆盖，松手后跟随当前音量
+            val volActive = state == CaptureState.STREAMING
+            volMinus.isEnabled = volActive
+            volPlus.isEnabled = volActive
+            volSeek.isEnabled = volActive
+            if (!volumeSeekTracking) {
+                val p = CaptureService.currentVolumePercent()
+                if (volSeek.progress != p) volSeek.progress = p
+                volLabel.text = if (volActive) "音量 $p%" else "音量（连接后可调）"
+            }
             // 状态变化时同步播报，避免读屏停留在「等待应答」不跟随连接结果
             val curStatus = CaptureService.status
             if (curStatus != lastAnnouncedStatus) {
@@ -246,6 +263,56 @@ class MainActivity : Activity() {
             setOnClickListener { onActionClicked() }
         }
         root.addView(actionButton)
+
+        // 应用内音量条：连接成功（STREAMING）才可用，断开禁用。滑条可拖动，读屏聚焦后可用上下手势增减。
+        volLabel = TextView(this).apply {
+            text = "音量（连接后可调）"
+            textSize = 16f
+            setPadding(0, dp(12), 0, dp(2))
+        }
+        root.addView(volLabel)
+        val volumeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        volMinus = Button(this).apply {
+            text = "−"
+            textSize = 22f
+            contentDescription = "减小"
+            minWidth = dp(56)
+            minHeight = dp(56)
+            setOnClickListener { CaptureService.adjustVolume(-5) }
+        }
+        volSeek = SeekBar(this).apply {
+            max = 100
+            progress = 100
+            contentDescription = "音量"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    volLabel.text = "音量 $p%"
+                    // 软件增益即时生效；接收端控制（DLNA/AirPlay2）拖动中只预览，松手再提交，避免网络命令刷屏
+                    if (!CaptureService.isVolumeReceiverControl()) CaptureService.setVolumePercent(p)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) { volumeSeekTracking = true }
+                override fun onStopTrackingTouch(sb: SeekBar) {
+                    volumeSeekTracking = false
+                    CaptureService.setVolumePercent(sb.progress)
+                }
+            })
+        }
+        volPlus = Button(this).apply {
+            text = "＋"
+            textSize = 22f
+            contentDescription = "增加"
+            minWidth = dp(56)
+            minHeight = dp(56)
+            setOnClickListener { CaptureService.adjustVolume(5) }
+        }
+        volumeRow.addView(volMinus)
+        volumeRow.addView(volSeek, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        volumeRow.addView(volPlus)
+        root.addView(volumeRow)
 
         wakeCheck = CheckBox(this).apply {
             text = "串流期间保持屏幕常亮（避免自动锁屏断开）"

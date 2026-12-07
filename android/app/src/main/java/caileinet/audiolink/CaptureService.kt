@@ -76,6 +76,18 @@ class CaptureService : Service() {
         /** 全通道（无线调试 REMOTE_SUBMIX）模式生效中：息屏/锁屏不停止 */
         @Volatile var allChannelActive: Boolean = false
             private set
+
+        /** 运行中的服务实例：供应用内音量条静态访问（同进程主线程调用）。 */
+        @Volatile private var instance: CaptureService? = null
+
+        /** 应用内音量条加减（步进 5%），与通知按钮同一套逻辑。 */
+        fun adjustVolume(delta: Int) { instance?.applyVolumeDelta(delta) }
+        /** 应用内音量滑条设置绝对百分比。 */
+        fun setVolumePercent(target: Int) { instance?.applyVolumeAbsolute(target) }
+        /** 当前面板音量百分比，供应用内滑条同步。 */
+        fun currentVolumePercent(): Int = instance?.volumePercent ?: 100
+        /** true=接收端控制（拖动中预览、松手提交）；false=软件增益（拖动即时生效）。 */
+        fun isVolumeReceiverControl(): Boolean = instance?.volumeReceiverControl ?: false
     }
 
     private var projection: MediaProjection? = null
@@ -171,6 +183,7 @@ class CaptureService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         Logger.init(applicationContext)
         createChannel()
     }
@@ -194,7 +207,7 @@ class CaptureService : Service() {
         // 通知栏音量面板加减按钮：仅串流中生效，不播报
         if (intent?.action == ACTION_VOL_UP || intent?.action == ACTION_VOL_DOWN) {
             if (running && state == CaptureState.STREAMING) {
-                adjustVolume(if (intent.action == ACTION_VOL_UP) 5 else -5)
+                applyVolumeDelta(if (intent.action == ACTION_VOL_UP) 5 else -5)
             } else if (state == CaptureState.IDLE || state == CaptureState.STOPPED) {
                 // 仅在完全空闲时兜底自停；连接中（CONNECTING）不得误杀正在进行的无线调试连接
                 startForegroundCompat("未在串流", allChannel = true)
@@ -715,6 +728,7 @@ class CaptureService : Service() {
             stopAll("服务销毁", finishService = false)
         }
         volumeExecutor.shutdownNow()
+        if (instance === this) instance = null
         super.onDestroy()
     }
 
@@ -882,11 +896,23 @@ class CaptureService : Service() {
         }
     }
 
-    /** 面板加减：步进 5%（AirPlay 合 3dB）。不播报；失败回退面板值。 */
-    private fun adjustVolume(delta: Int) {
+    /** 面板加减：步进 5%（AirPlay 合 3dB）。不播报；失败回退面板值。通知按钮与应用内按钮共用。 */
+    private fun applyVolumeDelta(delta: Int) {
         val old = volumePercent
         val new = (old + delta).coerceIn(0, 100)
         if (new == old) return
+        applyVolume(new, old)
+    }
+
+    /** 应用内音量滑条设置绝对百分比（0-100）。与通知按钮同一套接收端/软件增益逻辑。 */
+    private fun applyVolumeAbsolute(target: Int) {
+        val old = volumePercent
+        val new = target.coerceIn(0, 100)
+        if (new == old) return
+        applyVolume(new, old)
+    }
+
+    private fun applyVolume(new: Int, old: Int) {
         volumeUserAdjusted = true
         volumePercent = new
         updateNotification("$status，$muteStatus")
