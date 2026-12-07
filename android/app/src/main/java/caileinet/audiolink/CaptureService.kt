@@ -27,11 +27,11 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import java.io.DataInputStream
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class CaptureState { IDLE, CONNECTING, STREAMING, STOPPED }
 
@@ -104,10 +104,12 @@ class CaptureService : Service() {
 
     @Volatile private var running = false
     private val stopGuard = AtomicBoolean(false)
+    /** 会话代次：每次启动/停止递增，使上一会话残留的后台异步回调失效，避免顶掉新会话 */
+    private val sessionGen = AtomicLong(0)
     @Volatile private var lastEnforceMs = 0L
     private var virtualDisplay: android.hardware.display.VirtualDisplay? = null
     /** 全通道模式资源回收：关闭本地套接字与 ADB shell 流 */
-    private var wirelessClose: (() -> Unit)? = null
+    @Volatile private var wirelessClose: (() -> Unit)? = null
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
@@ -172,14 +174,16 @@ class CaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "用户停止"
-            if (!running) {
+            // 连接中（CONNECTING）也算活跃会话：必须走 stopAll 释放已持有的唤醒锁/Wi-Fi 锁并置 STOPPED，
+            // 否则后台无线调试线程完成后会误判 state 仍为 CONNECTING 而在销毁中的服务上强行串流。
+            if (running || state == CaptureState.CONNECTING) {
+                stopAll(reason)
+            } else {
                 // 进程被杀后旧通知按钮经 startForegroundService 拉起服务：必须先 startForeground
                 // 再退出，否则系统抛 ForegroundServiceDidNotStartInTimeException。无投影令牌，用 specialUse 类型。
                 startForegroundCompat("未在串流", allChannel = true)
                 stopForegroundCompat()
                 stopSelf()
-            } else {
-                stopAll(reason)
             }
             return START_NOT_STICKY
         }
@@ -187,7 +191,8 @@ class CaptureService : Service() {
         if (intent?.action == ACTION_VOL_UP || intent?.action == ACTION_VOL_DOWN) {
             if (running && state == CaptureState.STREAMING) {
                 adjustVolume(if (intent.action == ACTION_VOL_UP) 5 else -5)
-            } else if (!running) {
+            } else if (state == CaptureState.IDLE || state == CaptureState.STOPPED) {
+                // 仅在完全空闲时兜底自停；连接中（CONNECTING）不得误杀正在进行的无线调试连接
                 startForegroundCompat("未在串流", allChannel = true)
                 stopForegroundCompat()
                 stopSelf()
@@ -198,18 +203,22 @@ class CaptureService : Service() {
         val allChannel = intent?.getBooleanExtra(EXTRA_ALL_CHANNEL, false) ?: false
         if (intent == null || (!allChannel && !intent.hasExtra(EXTRA_RESULT_DATA))) {
             Logger.w("Service", "启动缺少投影令牌，恢复音量后退出")
+            // 经 startForegroundService 拉起须先进前台再退出，避免 FGS 超时崩溃
+            startForegroundCompat("启动参数缺失", allChannel = true)
             VolumeGuard.restore(this, "服务被重启但无令牌")
             state = CaptureState.IDLE
+            stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
         }
 
-        // 已有会话在运行时收到新启动：先完整停止旧会话（释放采集/投影/锁），避免资源叠加泄漏。
+        // 已有会话在运行或正在连接时收到新启动：先完整停止旧会话（释放采集/投影/锁），避免资源叠加泄漏。
         // finishService=false：不能 stopSelf，否则系统会销毁刚开始的新会话。
-        if (running) {
-            Logger.w("Service", "已有会话在运行，先停止旧会话再启动新会话")
+        if (running || state == CaptureState.CONNECTING) {
+            Logger.w("Service", "已有会话在运行/连接，先停止旧会话再启动新会话")
             stopAll("重新启动", finishService = false)
         }
+        val gen = sessionGen.incrementAndGet()
 
         Logger.startNewSession(applicationContext)
         val host = intent.getStringExtra(EXTRA_HOST) ?: ""
@@ -232,7 +241,7 @@ class CaptureService : Service() {
         if (allChannel) {
             allChannelActive = true
             acquireLocks()
-            beginWirelessCapture(host, port)
+            beginWirelessCapture(host, port, gen)
             handler.post(heartbeatTask)
             return START_NOT_STICKY
         }
@@ -324,67 +333,86 @@ class CaptureService : Service() {
      * 本机 127.0.0.1 套接字回收 PCM。免投屏授权、本机原生静音、锁屏不断。
      * 网络/ADB 操作放后台线程，避免主线程 ANR。
      */
-    private fun beginWirelessCapture(host: String, port: Int) {
+    private fun beginWirelessCapture(host: String, port: Int, gen: Long) {
         Thread {
             var server: ServerSocket? = null
             var handle: WirelessAdb.ShellHandle? = null
+            var client: java.net.Socket? = null
+            // 统一回收本地套接字与 ADB shell 流；关闭动作放后台线程，避免主线程网络异常
+            fun closeQuietly() {
+                try { client?.close() } catch (_: Exception) {}
+                try { handle?.close() } catch (_: Exception) {}
+                try { server?.close() } catch (_: Exception) {}
+            }
             try {
                 val connectPort = WirelessAdb.discoverPort(this, pairing = false, timeoutMs = 4000)
+                if (sessionGen.get() != gen) { closeQuietly(); return@Thread }
                 if (connectPort == null) {
-                    handler.post { stopAll("无线调试未开启，请在开发者选项打开「无线调试」开关后重试") }
+                    handler.post { if (sessionGen.get() == gen) stopAll("无线调试未开启，请在开发者选项打开「无线调试」开关后重试") }
                     return@Thread
                 }
                 val sampleRate = if (mode == MODE_AIRPLAY) 44100 else Protocol.SAMPLE_RATE
                 val frameBytes = if (mode == MODE_AIRPLAY) 352 * 4 else Protocol.FRAME_BYTES
                 val srv = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 12000 }
                 server = srv
+                // 立即登记可取消引用：stopAll 随时可关闭监听套接字打断 accept 阻塞
+                wirelessClose = { closeQuietly() }
                 val token = WirelessAdb.randomToken()
                 handle = WirelessAdb.launchShellServer(this, connectPort, srv.localPort, token, sampleRate, frameBytes)
-                val client = srv.accept()
-                client.tcpNoDelay = true
-                val ins = DataInputStream(client.getInputStream())
-                val line = ins.readLine()
+                if (sessionGen.get() != gen) { closeQuietly(); return@Thread }
+                val c = srv.accept()
+                client = c
+                c.tcpNoDelay = true
+                // 鉴权读取设超时与长度上限，防本机误连/对端卡死导致无限挂起
+                c.soTimeout = 3000
+                val ins = c.getInputStream()
+                val line = readTokenLine(ins, token.length + 1)
                 if (line != token) {
-                    try { client.close() } catch (_: Exception) {}
-                    handle.close()
-                    srv.close()
-                    handler.post { stopAll("全通道采集进程鉴权失败") }
+                    closeQuietly()
+                    handler.post { if (sessionGen.get() == gen) stopAll("全通道采集进程鉴权失败") }
                     return@Thread
                 }
+                c.soTimeout = 0
                 Logger.i("Capture", "全通道采集已建立 ${sampleRate}Hz/2ch/16bit（REMOTE_SUBMIX）")
-                val h = handle
                 handler.post {
-                    // 启动期间用户可能已停止：state 不再是 CONNECTING 则放弃并回收
-                    if (state != CaptureState.CONNECTING) {
-                        try { client.close() } catch (_: Exception) {}
-                        try { srv.close() } catch (_: Exception) {}
-                        h.close()
+                    // 启动期间用户可能已停止或另起新会话：代次失效或 state 非 CONNECTING 则放弃并后台回收
+                    if (sessionGen.get() != gen || state != CaptureState.CONNECTING) {
+                        Thread { closeQuietly() }.start()
                         return@post
                     }
-                    wirelessClose = {
-                        try { client.close() } catch (_: Exception) {}
-                        try { srv.close() } catch (_: Exception) {}
-                        h.close()
-                    }
+                    wirelessClose = { closeQuietly() }
                     startTransportAndCapture(host, port, muteOnConnect = false, allChannel = true) { buf ->
                         readFully(ins, buf)
                     }
                 }
             } catch (e: Exception) {
                 Logger.e("Service", "全通道启动失败", e)
-                try { handle?.close() } catch (_: Exception) {}
-                try { server?.close() } catch (_: Exception) {}
-                handler.post { stopAll("全通道启动失败：" + (e.message ?: "")) }
+                closeQuietly()
+                handler.post { if (sessionGen.get() == gen) stopAll("全通道启动失败：" + (e.message ?: "")) }
             }
         }.start()
     }
 
-    /** 读满整帧，保证绝对帧对齐；EOF 返回 -1。 */
+    /** 有界读取一行（token 鉴权用）：遇换行返回内容，EOF/超长返回 null。调用前须设 soTimeout。 */
+    private fun readTokenLine(ins: InputStream, maxLen: Int): String? {
+        val sb = StringBuilder()
+        var count = 0
+        while (count < maxLen) {
+            val b = ins.read()
+            if (b < 0) return null
+            count++
+            if (b == '\n'.code) return sb.toString()
+            sb.append(b.toChar())
+        }
+        return null
+    }
+
+    /** 读满整帧，保证绝对帧对齐；遇 EOF 一律返回 -1（丢弃残缺尾帧，避免破坏下游帧对齐）。 */
     private fun readFully(ins: InputStream, buf: ByteArray): Int {
         var off = 0
         while (off < buf.size) {
             val n = ins.read(buf, off, buf.size - off)
-            if (n < 0) return if (off == 0) -1 else off
+            if (n < 0) return -1
             off += n
         }
         return off
@@ -499,6 +527,13 @@ class CaptureService : Service() {
                         lastReportMs = nowMs
                     }
                 } else if (n < 0) {
+                    if (allChannel) {
+                        // 全通道采集源（ShellAudioServer/adbd）断开是确定性终止：立即停止，
+                        // 否则会停留在 STREAMING 无声空转，直到 2 小时上限才退出。
+                        Logger.w("Capture", "全通道采集已断开（读取返回 $n），停止会话")
+                        handler.post { if (running) stopAll("全通道采集已断开，请检查无线调试状态") }
+                        break
+                    }
                     readErrors++
                     if (readErrors == 1 || readErrors % 50 == 0) {
                         Logger.w("Capture", "读取返回 $n（累计 $readErrors 次）")
@@ -560,6 +595,8 @@ class CaptureService : Service() {
         if (!stopGuard.compareAndSet(false, true)) return
         running = false
         allChannelActive = false
+        // 递增代次：使上一会话残留的后台异步回调失效，不再回写状态或顶掉新会话
+        sessionGen.incrementAndGet()
 
         Logger.i("Service", "停止：$reason")
 
@@ -576,12 +613,12 @@ class CaptureService : Service() {
             if (rec != null && rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
         } catch (_: Exception) {
         }
-        // 全通道：关闭套接字与 ADB shell 流，解除采集线程的 socket 阻塞并终止 ShellAudioServer
+        // 全通道：关闭套接字与 ADB shell 流，解除采集线程的 socket 阻塞并终止 ShellAudioServer。
+        // 关闭 TLS/套接字属网络操作，放后台线程执行，避免主线程 NetworkOnMainThreadException 或卡顿。
         val wc = wirelessClose
         wirelessClose = null
-        try {
-            wc?.invoke()
-        } catch (_: Exception) {
+        if (wc != null) {
+            Thread { try { wc.invoke() } catch (_: Exception) {} }.start()
         }
 
         // 先恢复音量再做其余资源清理，缩短全程静音的时间
@@ -761,9 +798,15 @@ class CaptureService : Service() {
 
     private fun startForegroundCompat(text: String, allChannel: Boolean) {
         val notification = buildNotification(text)
-        val type = if (allChannel) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        startForeground(NOTIF_ID, notification, type)
+        // SPECIAL_USE 为 API 34 新增类型；低版本走两参 startForeground（类型由 manifest 声明），
+        // 与 VolumeRecoveryService 保持一致，避免传入未知类型位的兼容风险。
+        if (Build.VERSION.SDK_INT >= 34) {
+            val type = if (allChannel) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            startForeground(NOTIF_ID, notification, type)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
     }
 
     private fun updateNotification(text: String) {

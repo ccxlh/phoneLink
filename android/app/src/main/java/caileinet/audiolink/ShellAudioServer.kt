@@ -8,7 +8,6 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Looper
 import android.os.Process
-import java.io.BufferedOutputStream
 import java.net.Socket
 
 /**
@@ -27,6 +26,10 @@ object ShellAudioServer {
 
     @JvmStatic
     fun main(args: Array<String>) {
+        if (args.size < 4) {
+            System.err.println("ShellAudioServer 参数不足，需要 port token rate frameBytes")
+            return
+        }
         val port = args[0].toInt()
         val token = args[1]
         val sampleRate = args[2].toInt()
@@ -36,8 +39,9 @@ object ShellAudioServer {
         var socket: Socket? = null
         try {
             System.err.println("ShellAudioServer 启动 port=$port rate=$sampleRate frame=$frameBytes uid=${Process.myUid()}")
-            // ActivityThread.systemMain() 内部建 Handler 需要主线程 Looper，必须先 prepare（sndcpy 同款）
-            Looper.prepare()
+            // ActivityThread.systemMain() 与部分 ROM 音频框架依赖 getMainLooper()，
+            // 须 prepareMainLooper（scrcpy/sndcpy 同款），仅 prepare() 会使主 Looper 仍为 null
+            Looper.prepareMainLooper()
             val ctx = shellContext()
             val format = AudioFormat.Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -81,7 +85,8 @@ object ShellAudioServer {
 
             val sock = Socket("127.0.0.1", port).apply { tcpNoDelay = true }
             socket = sock
-            val out = BufferedOutputStream(sock.getOutputStream(), frameBytes * 4)
+            // 直接写套接字输出流（已 tcpNoDelay），免去每帧缓冲拷贝与冗余 flush
+            val out = sock.getOutputStream()
             // 一次性 Token 鉴权，防本机其他进程连入
             out.write((token + "\n").toByteArray(Charsets.US_ASCII))
             out.flush()
@@ -97,6 +102,8 @@ object ShellAudioServer {
                 } catch (_: Exception) {
                 }
                 try { rec.stop() } catch (_: Exception) {}
+                // 退出前释放 AudioRecord，促使 audioserver 尽快释放 REMOTE_SUBMIX 路由、恢复本机出声
+                try { rec.release() } catch (_: Exception) {}
                 try { sock.close() } catch (_: Exception) {}
                 System.exit(0)
             }.apply { isDaemon = true }.start()
@@ -106,7 +113,6 @@ object ShellAudioServer {
                 val n = rec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
                 if (n > 0) {
                     out.write(buf, 0, n)
-                    out.flush()
                 } else if (n < 0) {
                     break
                 }
@@ -142,6 +148,8 @@ object ShellAudioServer {
         return object : ContextWrapper(sysCtx) {
             override fun getPackageName(): String = "com.android.shell"
             override fun getOpPackageName(): String = "com.android.shell"
+            // 防止框架经 getApplicationContext() 逃逸回 android 系统上下文，破坏 shell 身份伪装
+            override fun getApplicationContext(): Context = this
             override fun getAttributionSource(): android.content.AttributionSource {
                 return if (Build.VERSION.SDK_INT >= 31) {
                     android.content.AttributionSource.Builder(Process.myUid())

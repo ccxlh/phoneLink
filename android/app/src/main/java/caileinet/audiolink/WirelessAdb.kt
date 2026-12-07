@@ -3,6 +3,7 @@ package caileinet.audiolink
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import com.flyfishxu.kadb.Kadb
 import com.flyfishxu.kadb.cert.KadbCert
@@ -11,6 +12,7 @@ import com.flyfishxu.kadb.shell.AdbShellPacket
 import com.flyfishxu.kadb.shell.AdbShellStream
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -65,11 +67,33 @@ object WirelessAdb {
         val serviceType = if (pairing) "_adb-tls-pairing._tcp." else "_adb-tls-connect._tcp."
         val nsd = ctx.applicationContext.getSystemService(NsdManager::class.java)
         val found = AtomicInteger(-1)
+        val startFailed = AtomicInteger(0)
         val callbacks = CopyOnWriteArrayList<NsdManager.ServiceInfoCallback>()
-        // 局域网里其他开了无线调试的设备也会广播同类服务；只认本机 IP，
-        // 否则拿别家端口连 127.0.0.1 必然失败。解析不到主机名时放行（兼容旧行为）。
-        val localIp = NetUtil.localIpv4()
-        fun isSelf(host: String?): Boolean = host == null || host == localIp || host == "127.0.0.1"
+        // 组播锁：避免 Wi-Fi 芯片过滤 mDNS 组播包导致发现不到本机服务。
+        // 配对与日常连接两个入口统一在此持有/释放，调用方无需各自加锁。
+        val wm = ctx.applicationContext.getSystemService(WifiManager::class.java)
+        val multicast = try {
+            wm.createMulticastLock("adb_mdns").apply { setReferenceCounted(false); acquire() }
+        } catch (_: Exception) { null }
+        // 局域网里其他开了无线调试的设备也会广播同类服务；只认本机地址。
+        // 枚举本机全部 IPv4/IPv6（API<34 的 NsdServiceInfo.host 可能是 IPv6），去掉 %iface 后缀。
+        val localAddrs = HashSet<String>()
+        try {
+            val nifs = NetworkInterface.getNetworkInterfaces()
+            while (nifs.hasMoreElements()) {
+                val addrs = nifs.nextElement().inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val h = addrs.nextElement().hostAddress ?: continue
+                    localAddrs.add(h.substringBefore('%'))
+                }
+            }
+        } catch (_: Exception) {}
+        fun isSelf(host: String?): Boolean {
+            // 无法枚举到本机地址时保守放行；否则要求命中本机回环或本机地址集合
+            if (host == null) return localAddrs.isEmpty()
+            val h = host.substringBefore('%')
+            return h == "127.0.0.1" || h == "::1" || h in localAddrs
+        }
 
         val listener = if (Build.VERSION.SDK_INT >= 34) {
             object : NsdManager.DiscoveryListener {
@@ -84,7 +108,9 @@ object WirelessAdb {
                             }
                         }
                         override fun onServiceLost() {}
-                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {}
+                        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                            Logger.w("Adb", "mDNS 服务信息回调注册失败 code=$errorCode")
+                        }
                         override fun onServiceInfoCallbackUnregistered() {}
                     }
                     callbacks.add(cb)
@@ -92,7 +118,10 @@ object WirelessAdb {
                 }
                 override fun onServiceLost(info: NsdServiceInfo) {}
                 override fun onDiscoveryStopped(serviceType: String) {}
-                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    Logger.w("Adb", "mDNS 发现启动失败 code=$errorCode")
+                    startFailed.set(1)
+                }
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
             }
         } else {
@@ -102,7 +131,9 @@ object WirelessAdb {
                     try {
                         @Suppress("DEPRECATION")
                         nsd.resolveService(info, object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(i: NsdServiceInfo, errorCode: Int) {}
+                            override fun onResolveFailed(i: NsdServiceInfo, errorCode: Int) {
+                                Logger.w("Adb", "mDNS 解析失败 code=$errorCode")
+                            }
                             override fun onServiceResolved(i: NsdServiceInfo) {
                                 @Suppress("DEPRECATION")
                                 val host = i.host?.hostAddress
@@ -113,7 +144,10 @@ object WirelessAdb {
                 }
                 override fun onServiceLost(info: NsdServiceInfo) {}
                 override fun onDiscoveryStopped(serviceType: String) {}
-                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    Logger.w("Adb", "mDNS 发现启动失败 code=$errorCode")
+                    startFailed.set(1)
+                }
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
             }
         }
@@ -121,7 +155,7 @@ object WirelessAdb {
         return try {
             nsd.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
             val deadline = System.currentTimeMillis() + timeoutMs
-            while (System.currentTimeMillis() < deadline && found.get() < 0) Thread.sleep(100)
+            while (System.currentTimeMillis() < deadline && found.get() < 0 && startFailed.get() == 0) Thread.sleep(100)
             found.get().takeIf { it > 0 }
         } catch (e: Exception) {
             Logger.e("Adb", "mDNS 发现失败", e)
@@ -131,6 +165,7 @@ object WirelessAdb {
             if (Build.VERSION.SDK_INT >= 34) {
                 for (cb in callbacks) try { nsd.unregisterServiceInfoCallback(cb) } catch (_: Exception) {}
             }
+            try { multicast?.release() } catch (_: Exception) {}
         }
     }
 
@@ -176,15 +211,24 @@ object WirelessAdb {
         frameBytes: Int,
     ): ShellHandle {
         init(ctx)
-        val kadb = Kadb.create("127.0.0.1", connectPort, 5000, 0)
+        val kadb = try {
+            Kadb.create("127.0.0.1", connectPort, 5000, 0)
+        } catch (e: Exception) {
+            // TLS 握手 / ADB 认证失败：多为本机无线调试授权被撤销，给出明确引导而非底层异常文本
+            throw IllegalStateException("无线调试连接失败，授权可能已失效，请点「配对无线调试」重新配对（${e.message}）", e)
+        }
         try {
-            val apkPath = kadb.shell("pm path caileinet.audiolink | head -1 | cut -d: -f2").allOutput.trim()
+            // 只执行 pm path，在 Kotlin 侧解析 package: 行，避免 shell 管道混入 stderr 告警误取
+            val apkPath = kadb.shell("pm path caileinet.audiolink").allOutput
+                .lineSequence().firstOrNull { it.trim().startsWith("package:") }
+                ?.substringAfter("package:")?.trim() ?: ""
             if (apkPath.isEmpty()) {
                 throw IllegalStateException("未取得本应用 APK 路径")
             }
             val cmd = "CLASSPATH=$apkPath app_process / caileinet.audiolink.ShellAudioServer " +
                     "$serverPort $token $sampleRate $frameBytes"
-            Logger.i("Adb", "拉起全通道采集进程：$cmd")
+            // 日志脱敏：token 为本机鉴权凭据，不写入可分享日志
+            Logger.i("Adb", "拉起全通道采集进程：端口=$serverPort 采样=$sampleRate 帧=$frameBytes")
             val stream = kadb.openShell(cmd)
             // 读取采集进程的 stdout/stderr/exit 并记日志，暴露 app_process 崩溃 / REMOTE_SUBMIX 初始化失败等真实原因
             Thread {
@@ -200,7 +244,8 @@ object WirelessAdb {
                                 if (s.isNotEmpty()) Logger.w("ShellSrv", s)
                             }
                             is AdbShellPacket.Exit -> {
-                                Logger.w("ShellSrv", "采集进程退出 code=${p.payload[0].toUByte().toInt()}")
+                                val code = p.payload.firstOrNull()?.toUByte()?.toInt() ?: -1
+                                Logger.w("ShellSrv", "采集进程退出 code=$code")
                                 break
                             }
                         }

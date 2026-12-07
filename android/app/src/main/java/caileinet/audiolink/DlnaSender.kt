@@ -243,7 +243,9 @@ class DlnaSender(
             "RenderingControl", rcPath ?: return null, "GetVolume",
             "<InstanceID>0</InstanceID><Channel>Master</Channel>"
         ) ?: return null
-        return Regex("<CurrentVolume>(\\d+)</CurrentVolume>").find(resp)?.groupValues?.get(1)?.toIntOrNull()
+        // 兼容带命名空间前缀/属性/空白的节点（如 <u:CurrentVolume>50</u:CurrentVolume>）
+        return Regex("<(?:\\w+:)?CurrentVolume[^>]*>\\s*(\\d+)\\s*</(?:\\w+:)?CurrentVolume>", RegexOption.IGNORE_CASE)
+            .find(resp)?.groupValues?.get(1)?.toIntOrNull()
     }
 
     /** 设置渲染器音量 0-100。须在后台线程调用。 */

@@ -7,10 +7,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.app.RemoteInput
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 无线调试首次配对服务（specialUse 前台 + 通知栏 RemoteInput 直接回复）。
@@ -35,14 +35,22 @@ class AdbPairingService : Service() {
 
         @Volatile var lastResult: String? = null
 
-        fun start(ctx: android.content.Context) {
+        /** 启动配对服务；失败（如后台启动受限）返回 false，由调用方提示用户。 */
+        fun start(ctx: android.content.Context): Boolean {
             lastResult = null
-            ctx.startForegroundService(Intent(ctx, AdbPairingService::class.java).setAction(ACTION_START))
+            return try {
+                ctx.startForegroundService(Intent(ctx, AdbPairingService::class.java).setAction(ACTION_START))
+                true
+            } catch (e: Exception) {
+                Logger.e("AdbPair", "启动配对服务失败", e)
+                false
+            }
         }
     }
 
-    @Volatile private var pairing = false
+    private val pairing = AtomicBoolean(false)
     @Volatile private var cancelled = false
+    @Volatile private var pairThread: Thread? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -55,36 +63,32 @@ class AdbPairingService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 cancelled = false
-                startForeground(
-                    NOTIF,
-                    buildNotification(
-                        "第1步：在开发者选项打开「无线调试」，点「使用配对码配对设备」，听读屏播报的 6 位配对码。" +
-                            "第2步：下拉本通知，点「输入配对码」，输入并发送（配对弹窗保持开着，不要关闭）。"
-                    ),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                )
+                startForegroundCompat(buildNotification(
+                    "第1步：在开发者选项打开「无线调试」，点「使用配对码配对设备」，听读屏播报的 6 位配对码。" +
+                        "第2步：下拉本通知，点「输入配对码」，输入并发送（配对弹窗保持开着，不要关闭）。"
+                ))
             }
             ACTION_PAIR_CODE -> {
-                val code = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CODE)?.toString()?.trim()
-                if (code.isNullOrEmpty()) {
-                    notify(buildNotification("没收到配对码，请重新点「输入配对码」输入 6 位数字。"))
+                // 回复经 getForegroundService 拉起，须立即进前台，避免进程被回收后后台启动被杀
+                startForegroundCompat(buildNotification("正在配对，请保持「使用配对码配对设备」弹窗开着…"))
+                val raw = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CODE)?.toString()
+                // 容错：提取纯数字并校验 6 位，避免「123 456」「配对码：123456」等白等 mDNS 后才失败
+                val code = raw?.filter { it.isDigit() }
+                if (code == null || code.length != 6) {
+                    notify(buildNotification("配对码须为 6 位数字，请重新点「输入配对码」输入。"))
                     return START_NOT_STICKY
                 }
-                if (pairing) {
+                if (!pairing.compareAndSet(false, true)) {
                     return START_NOT_STICKY
                 }
-                pairing = true
+                cancelled = false
                 notify(buildNotification("正在配对，请保持「使用配对码配对设备」弹窗开着…"))
-                Thread {
-                    var multicast: WifiManager.MulticastLock? = null
+                val t = Thread {
                     try {
-                        // 组播锁：避免 Wi-Fi 芯片过滤 mDNS 组播包导致发现不到本机配对服务
-                        val wm = applicationContext.getSystemService(WifiManager::class.java)
-                        multicast = wm.createMulticastLock("adb_pair_mdns").apply {
-                            setReferenceCounted(false)
-                            acquire()
-                        }
+                        if (cancelled) return@Thread
+                        // 组播锁已统一收进 WirelessAdb.discoverPort，此处无需重复加锁
                         val port = WirelessAdb.discoverPort(this, pairing = true, timeoutMs = 10000)
+                        if (cancelled) return@Thread
                         if (port == null) {
                             Logger.w("AdbPair", "未发现配对端口")
                             notify(buildNotification(
@@ -94,7 +98,10 @@ class AdbPairingService : Service() {
                             return@Thread
                         }
                         Logger.i("AdbPair", "发现配对端口 $port，开始配对")
+                        if (cancelled) return@Thread
                         val ok = WirelessAdb.pair(this, port, code)
+                        // 取消后即便配对已完成，也不再弹成功通知/改 lastResult（密钥已持久化属正常）
+                        if (cancelled) return@Thread
                         if (ok) {
                             lastResult = "配对成功"
                             // 先撤前台通知并停服务，再用独立 ID 发成功提示，避免被 stopSelf 一并移除
@@ -121,22 +128,34 @@ class AdbPairingService : Service() {
                         }
                     } catch (e: Exception) {
                         Logger.e("AdbPair", "配对异常", e)
-                        notify(buildNotification("配对出错：" + (e.message ?: "") + "。请重试。"))
+                        if (!cancelled) notify(buildNotification("配对出错：" + (e.message ?: "") + "。请重试。"))
                     } finally {
-                        try { multicast?.release() } catch (_: Exception) {}
-                        pairing = false
+                        pairing.set(false)
+                        pairThread = null
                     }
-                }.start()
+                }
+                pairThread = t
+                t.start()
             }
             ACTION_CANCEL -> {
-                // 用户放弃配对：撤通知并停服务，避免常驻通知与前台服务永远挂着
+                // 用户放弃配对：中断配对线程、撤通知并停服务，避免常驻通知与前台服务永远挂着
                 Logger.i("AdbPair", "用户取消配对")
                 cancelled = true
+                pairThread?.interrupt()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }
         return START_NOT_STICKY
+    }
+
+    /** SPECIAL_USE 为 API 34 新增类型，低版本走两参 startForeground，与 VolumeRecoveryService 一致。 */
+    private fun startForegroundCompat(n: Notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF, n)
+        }
     }
 
     private fun notify(n: Notification) {
@@ -148,7 +167,8 @@ class AdbPairingService : Service() {
         val remoteInput = RemoteInput.Builder(KEY_CODE).setLabel("输入 6 位配对码").build()
         val replyIntent = Intent(this, AdbPairingService::class.java).setAction(ACTION_PAIR_CODE)
         val mut = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
-        val pending = PendingIntent.getService(this, 1, replyIntent, PendingIntent.FLAG_UPDATE_CURRENT or mut)
+        // 回复走 getForegroundService：进程被回收后重新拉起也能进前台，配对中途不被系统杀
+        val pending = PendingIntent.getForegroundService(this, 1, replyIntent, PendingIntent.FLAG_UPDATE_CURRENT or mut)
         // 动作必须带图标，部分系统（ColorOS 等）无图标时不渲染内联回复按钮
         val action = Notification.Action.Builder(
             android.R.drawable.ic_menu_edit, "输入配对码", pending
@@ -168,6 +188,12 @@ class AdbPairingService : Service() {
                 android.R.drawable.ic_menu_close_clear_cancel, "取消配对", cancelPending
             ).build())
             .build()
+    }
+
+    override fun onDestroy() {
+        cancelled = true
+        pairThread?.interrupt()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

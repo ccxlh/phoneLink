@@ -44,6 +44,7 @@ class MainActivity : Activity() {
         private const val KEY_ALL_CHANNEL = "all_channel"
         private const val REQ_PERM = 1001
         private const val REQ_PROJECTION = 1002
+        private const val REQ_NOTIF = 1003
         private val IP_PATTERN = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     }
 
@@ -269,6 +270,8 @@ class MainActivity : Activity() {
         allChannelCheck = CheckBox(this).apply {
             text = "全通道转发（含读屏与系统音、锁屏不断，需无线调试）"
             textSize = 16f
+            // 无线调试需 Android 11（API 30）及以上，低版本禁用入口
+            isEnabled = Build.VERSION.SDK_INT >= 30
             isChecked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ALL_CHANNEL, false) &&
                 WirelessAdb.isPaired(this@MainActivity)
             // 用点击监听而非勾选变化监听：未配对时程序化回退勾选不会再次触发
@@ -296,6 +299,7 @@ class MainActivity : Activity() {
             text = "配对无线调试（仅首次需要）"
             textSize = 16f
             minHeight = dp(52)
+            isEnabled = Build.VERSION.SDK_INT >= 30
             setOnClickListener { startPairingFlow() }
         })
 
@@ -425,6 +429,19 @@ class MainActivity : Activity() {
             } else {
                 afterPermission = null
                 showTip("没有录音权限无法采集音频，请在系统设置里授权后重试。")
+            }
+        } else if (requestCode == REQ_NOTIF) {
+            // 配对专用通知权限：授权后继续配对流程；被拒则引导去应用详情开启，不能放行进入无通知的配对
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                startPairingFlow()
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("提示")
+                    .setMessage("没有通知权限，配对码输入框不会出现。请在应用设置里开启通知后重试。")
+                    .setPositiveButton("去设置") { _, _ -> openAppDetails() }
+                    .setNegativeButton("知道了", null)
+                    .show()
+                announce("没有通知权限，配对码输入框不会出现，请在应用设置里开启通知")
             }
         }
     }
@@ -637,17 +654,28 @@ class MainActivity : Activity() {
         announce("正在停止。日志不会清空，需要时点分享日志")
     }
 
-    /** 全通道连接前检查无线调试开关：关闭则提示、不启动服务；开启才拉起采集。
-     *  直接读系统开关 adb_wifi_enabled，比 mDNS 探测可靠（关闭后 mDNS 广播可能残留导致误判）。 */
+    /** 全通道连接前检查无线调试开关：明确关闭则提示、不启动服务；开启或读取异常则放行（交由 mDNS 实测兜底）。 */
     private fun startAllChannelWithCheck(intent: Intent, waitingMsg: String) {
-        val adbWifiOn = try {
+        // 个别定制 ROM 读取该设置会抛异常：异常时不误拦，放行交由 CaptureService 的 mDNS 实测兜底
+        val adbWifiOn: Boolean? = try {
             Settings.Global.getInt(contentResolver, "adb_wifi_enabled", 0) == 1
         } catch (e: Exception) {
-            false
+            null
         }
-        if (!adbWifiOn) {
+        if (adbWifiOn == false) {
             Logger.w("Activity", "连接前检查：无线调试未开启")
-            showTip("无线调试未开启。请在开发者选项打开「无线调试」开关后重试。")
+            AlertDialog.Builder(this)
+                .setTitle("提示")
+                .setMessage("无线调试未开启。请在开发者选项打开「无线调试」开关后重试。")
+                .setPositiveButton("去开发者选项") { _, _ ->
+                    try {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                    } catch (e: Exception) {
+                        openAppDetails()
+                    }
+                }
+                .setNegativeButton("知道了", null)
+                .show()
             announce("无线调试未开启，请在开发者选项打开无线调试开关后重试")
             return
         }
@@ -660,6 +688,10 @@ class MainActivity : Activity() {
         getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ALL_CHANNEL, false) && WirelessAdb.isPaired(this)
 
     private fun updateAdbStatus() {
+        if (Build.VERSION.SDK_INT < 30) {
+            adbStatusView.text = "无线调试：当前系统低于 Android 11，不支持全通道转发，请用投屏采集模式。"
+            return
+        }
         val paired = WirelessAdb.isPaired(this)
         val text = when {
             !paired -> "无线调试：未配对。勾选全通道会引导完成一次配对。"
@@ -671,6 +703,18 @@ class MainActivity : Activity() {
 
     /** 引导首次配对：拉起配对服务（通知栏输入配对码）并跳转开发者选项 */
     private fun startPairingFlow() {
+        if (Build.VERSION.SDK_INT < 30) {
+            showTip("全通道转发需要 Android 11 及以上版本的无线调试功能，当前系统不支持。可改用投屏采集模式。")
+            return
+        }
+        // 配对依赖通知栏输入框：Android 13+ 无通知权限时通知被静默屏蔽、流程卡死，须先申请
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+            announce("配对需要通知权限，请先允许通知")
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle("配对无线调试（仅首次）")
             .setMessage(
@@ -681,7 +725,10 @@ class MainActivity : Activity() {
                 "配对成功后返回应用，会自动开启全通道转发。"
             )
             .setPositiveButton("去设置") { _, _ ->
-                AdbPairingService.start(this)
+                if (!AdbPairingService.start(this)) {
+                    showTip("配对服务启动失败，请返回应用重试。")
+                    return@setPositiveButton
+                }
                 try {
                     startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
                 } catch (e: Exception) {
