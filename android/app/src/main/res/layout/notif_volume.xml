@@ -18,6 +18,7 @@
         android:textStyle="bold"
         android:textColor="?android:attr/textColorPrimary"
         android:background="?android:attr/selectableItemBackground"
+        android:focusable="true"
         android:contentDescription="音量减小" />
 
     <ProgressBar
@@ -28,7 +29,9 @@
         android:layout_weight="1"
         android:layout_marginStart="8dp"
         android:layout_marginEnd="8dp"
-        android:max="100" />
+        android:max="100"
+        android:focusable="true"
+        android:screenReaderFocusable="true" />
 
     <TextView
         android:id="@+id/vol_text"
@@ -48,5 +51,6 @@
         android:textStyle="bold"
         android:textColor="?android:attr/textColorPrimary"
         android:background="?android:attr/selectableItemBackground"
+        android:focusable="true"
         android:contentDescription="音量增大" />
 </LinearLayout>

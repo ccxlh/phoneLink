@@ -824,6 +824,7 @@ class CaptureService : Service() {
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .addAction(Notification.Action.Builder(null, "停止", stopPending).build())
             .build()
     }
@@ -948,6 +949,9 @@ class CaptureService : Service() {
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
+            // 更新时不再当作新提醒（声音/振动/heads-up 会抢占无障碍焦点）；
+            // 配合固定布局让 SystemUI 走 reapply 复用视图，尽量保住读屏焦点以便连续点加减。
+            .setOnlyAlertOnce(true)
             .setStyle(Notification.DecoratedCustomViewStyle())
             .setCustomContentView(views)
             .setCustomBigContentView(views)
