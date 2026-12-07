@@ -19,7 +19,7 @@
         android:textColor="?android:attr/textColorPrimary"
         android:background="?android:attr/selectableItemBackground"
         android:focusable="true"
-        android:contentDescription="音量减小" />
+        android:contentDescription="减小" />
 
     <ProgressBar
         android:id="@+id/vol_progress"
@@ -52,5 +52,5 @@
         android:textColor="?android:attr/textColorPrimary"
         android:background="?android:attr/selectableItemBackground"
         android:focusable="true"
-        android:contentDescription="音量增大" />
+        android:contentDescription="增加" />
 </LinearLayout>
