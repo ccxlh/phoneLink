@@ -80,17 +80,20 @@ object WirelessAdb {
         val localAddrs = HashSet<String>()
         try {
             val nifs = NetworkInterface.getNetworkInterfaces()
-            while (nifs.hasMoreElements()) {
-                val addrs = nifs.nextElement().inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val h = addrs.nextElement().hostAddress ?: continue
-                    localAddrs.add(h.substringBefore('%'))
+            if (nifs != null) {
+                while (nifs.hasMoreElements()) {
+                    val addrs = nifs.nextElement().inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val h = addrs.nextElement().hostAddress ?: continue
+                        localAddrs.add(h.substringBefore('%'))
+                    }
                 }
             }
         } catch (_: Exception) {}
         fun isSelf(host: String?): Boolean {
-            // 无法枚举到本机地址时保守放行；否则要求命中本机回环或本机地址集合
-            if (host == null) return localAddrs.isEmpty()
+            // 枚举不到本机地址时无法判定，保守放行（含 host 非空但本机集合为空的情形）
+            if (localAddrs.isEmpty()) return true
+            if (host == null) return false
             val h = host.substringBefore('%')
             return h == "127.0.0.1" || h == "::1" || h in localAddrs
         }
@@ -101,9 +104,10 @@ object WirelessAdb {
                 override fun onServiceFound(info: NsdServiceInfo) {
                     val cb = object : NsdManager.ServiceInfoCallback {
                         override fun onServiceUpdated(resolved: NsdServiceInfo) {
-                            val addr = resolved.hostAddresses.firstOrNull { it is java.net.Inet4Address }
-                                ?: resolved.hostAddresses.firstOrNull()
-                            if (resolved.port > 0 && isSelf(addr?.hostAddress)) {
+                            // 多网卡/VPN/仅 IPv6 环境：校验全部地址而非仅首个，避免漏判本机
+                            val self = if (resolved.hostAddresses.isEmpty()) isSelf(null)
+                            else resolved.hostAddresses.any { isSelf(it.hostAddress) }
+                            if (resolved.port > 0 && self) {
                                 found.compareAndSet(-1, resolved.port)
                             }
                         }
@@ -157,6 +161,10 @@ object WirelessAdb {
             val deadline = System.currentTimeMillis() + timeoutMs
             while (System.currentTimeMillis() < deadline && found.get() < 0 && startFailed.get() == 0) Thread.sleep(100)
             found.get().takeIf { it > 0 }
+        } catch (_: InterruptedException) {
+            // 取消配对会 interrupt 本线程：恢复中断标志后静默返回，不打误导性错误堆栈
+            Thread.currentThread().interrupt()
+            null
         } catch (e: Exception) {
             Logger.e("Adb", "mDNS 发现失败", e)
             null

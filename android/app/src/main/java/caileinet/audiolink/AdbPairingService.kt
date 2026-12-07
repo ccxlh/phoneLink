@@ -69,7 +69,9 @@ class AdbPairingService : Service() {
                 ))
             }
             ACTION_PAIR_CODE -> {
-                // 回复经 getForegroundService 拉起，须立即进前台，避免进程被回收后后台启动被杀
+                // 先复位取消标志：否则上次取消后本次非法配对码的提示会被 notify 的 cancelled 守卫吞掉，
+                // 通知卡在「正在配对…」；随后进前台（回复经 getForegroundService 拉起，防后台启动被杀）
+                cancelled = false
                 startForegroundCompat(buildNotification("正在配对，请保持「使用配对码配对设备」弹窗开着…"))
                 val raw = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_CODE)?.toString()
                 // 容错：提取纯数字并校验 6 位，避免「123 456」「配对码：123456」等白等 mDNS 后才失败
@@ -81,8 +83,6 @@ class AdbPairingService : Service() {
                 if (!pairing.compareAndSet(false, true)) {
                     return START_NOT_STICKY
                 }
-                cancelled = false
-                notify(buildNotification("正在配对，请保持「使用配对码配对设备」弹窗开着…"))
                 val t = Thread {
                     try {
                         if (cancelled) return@Thread
@@ -138,10 +138,12 @@ class AdbPairingService : Service() {
                 t.start()
             }
             ACTION_CANCEL -> {
-                // 用户放弃配对：中断配对线程、撤通知并停服务，避免常驻通知与前台服务永远挂着
+                // 用户放弃配对：中断配对线程、撤通知并停服务，避免常驻通知与前台服务永远挂着。
+                // 取消按钮经 getForegroundService 拉起，须先进前台再退出，防 FGS 超时崩溃。
                 Logger.i("AdbPair", "用户取消配对")
                 cancelled = true
                 pairThread?.interrupt()
+                startForegroundCompat(buildNotification("已取消配对"))
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -173,7 +175,8 @@ class AdbPairingService : Service() {
         val action = Notification.Action.Builder(
             android.R.drawable.ic_menu_edit, "输入配对码", pending
         ).addRemoteInput(remoteInput).build()
-        val cancelPending = PendingIntent.getService(
+        // 取消同样走 getForegroundService：进程被回收后点残留通知仍能生效（getService 会被后台启动限制拒绝）
+        val cancelPending = PendingIntent.getForegroundService(
             this, 2, Intent(this, AdbPairingService::class.java).setAction(ACTION_CANCEL),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )

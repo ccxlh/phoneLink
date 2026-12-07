@@ -110,6 +110,10 @@ class CaptureService : Service() {
     private var virtualDisplay: android.hardware.display.VirtualDisplay? = null
     /** 全通道模式资源回收：关闭本地套接字与 ADB shell 流 */
     @Volatile private var wirelessClose: (() -> Unit)? = null
+    /** wirelessClose 的登记/摘除同步锁：防后台线程登记与主线程 stopAll 摘除交错覆盖 */
+    private val wirelessLock = Any()
+    /** 全通道连接后台线程：停止时 interrupt 立即中止 mDNS 等待，不必白等超时 */
+    @Volatile private var wirelessThread: Thread? = null
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
@@ -241,7 +245,10 @@ class CaptureService : Service() {
         if (allChannel) {
             allChannelActive = true
             acquireLocks()
-            beginWirelessCapture(host, port, gen)
+            // 采样率/帧长在主线程按当前 mode 算好按值传入，避免后台线程读到被新会话改写的 mode
+            val sr = if (mode == MODE_AIRPLAY) 44100 else Protocol.SAMPLE_RATE
+            val fb = if (mode == MODE_AIRPLAY) 352 * 4 else Protocol.FRAME_BYTES
+            beginWirelessCapture(host, port, gen, sr, fb)
             handler.post(heartbeatTask)
             return START_NOT_STICKY
         }
@@ -259,12 +266,12 @@ class CaptureService : Service() {
         }
 
         acquireLocks()
-        beginCapture(resultCode, resultData, host, port, muteOnConnect)
+        beginCapture(resultCode, resultData, host, port, muteOnConnect, gen)
         handler.post(heartbeatTask)
         return START_NOT_STICKY
     }
 
-    private fun beginCapture(resultCode: Int, resultData: Intent, host: String, port: Int, muteOnConnect: Boolean) {
+    private fun beginCapture(resultCode: Int, resultData: Intent, host: String, port: Int, muteOnConnect: Boolean, gen: Long) {
         try {
             val manager = getSystemService(MediaProjectionManager::class.java)
             val proj = manager.getMediaProjection(resultCode, resultData)
@@ -319,7 +326,7 @@ class CaptureService : Service() {
             rec.startRecording()
             Logger.i("Capture", "采集开始 ${sampleRate}Hz/2ch/16bit，最小缓冲 $minBuf，实际 $bufferBytes")
 
-            startTransportAndCapture(host, port, muteOnConnect, allChannel = false) { buf ->
+            startTransportAndCapture(host, port, muteOnConnect, allChannel = false, gen = gen) { buf ->
                 rec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
             }
         } catch (e: Exception) {
@@ -333,17 +340,26 @@ class CaptureService : Service() {
      * 本机 127.0.0.1 套接字回收 PCM。免投屏授权、本机原生静音、锁屏不断。
      * 网络/ADB 操作放后台线程，避免主线程 ANR。
      */
-    private fun beginWirelessCapture(host: String, port: Int, gen: Long) {
-        Thread {
-            var server: ServerSocket? = null
-            var handle: WirelessAdb.ShellHandle? = null
-            var client: java.net.Socket? = null
-            // 统一回收本地套接字与 ADB shell 流；关闭动作放后台线程，避免主线程网络异常
-            fun closeQuietly() {
-                try { client?.close() } catch (_: Exception) {}
-                try { handle?.close() } catch (_: Exception) {}
-                try { server?.close() } catch (_: Exception) {}
-            }
+    /** 全通道资源 holder：@Volatile 保证后台登记线程与 stopAll 关闭线程间的可见性（ARM64 弱内存模型）。 */
+    private class WirelessRes {
+        @Volatile var server: ServerSocket? = null
+        @Volatile var handle: WirelessAdb.ShellHandle? = null
+        @Volatile var client: java.net.Socket? = null
+    }
+
+    private fun beginWirelessCapture(host: String, port: Int, gen: Long, sampleRate: Int, frameBytes: Int) {
+        val res = WirelessRes()
+        // 统一回收本地套接字与 ADB shell 流；关闭动作放后台线程，避免主线程网络异常
+        fun closeQuietly() {
+            try { res.client?.close() } catch (_: Exception) {}
+            try { res.handle?.close() } catch (_: Exception) {}
+            try { res.server?.close() } catch (_: Exception) {}
+        }
+        // 登记可取消引用：与 stopAll 的摘除同步，并核对代次，防旧会话覆盖新会话的 wirelessClose
+        fun registerClose(): Boolean = synchronized(wirelessLock) {
+            if (sessionGen.get() != gen) false else { wirelessClose = { closeQuietly() }; true }
+        }
+        val t = Thread {
             try {
                 val connectPort = WirelessAdb.discoverPort(this, pairing = false, timeoutMs = 4000)
                 if (sessionGen.get() != gen) { closeQuietly(); return@Thread }
@@ -351,17 +367,15 @@ class CaptureService : Service() {
                     handler.post { if (sessionGen.get() == gen) stopAll("无线调试未开启，请在开发者选项打开「无线调试」开关后重试") }
                     return@Thread
                 }
-                val sampleRate = if (mode == MODE_AIRPLAY) 44100 else Protocol.SAMPLE_RATE
-                val frameBytes = if (mode == MODE_AIRPLAY) 352 * 4 else Protocol.FRAME_BYTES
                 val srv = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 12000 }
-                server = srv
-                // 立即登记可取消引用：stopAll 随时可关闭监听套接字打断 accept 阻塞
-                wirelessClose = { closeQuietly() }
+                res.server = srv
+                // 立即登记：stopAll 随时可关闭监听套接字打断 accept 阻塞
+                if (!registerClose()) { closeQuietly(); return@Thread }
                 val token = WirelessAdb.randomToken()
-                handle = WirelessAdb.launchShellServer(this, connectPort, srv.localPort, token, sampleRate, frameBytes)
+                res.handle = WirelessAdb.launchShellServer(this, connectPort, srv.localPort, token, sampleRate, frameBytes)
                 if (sessionGen.get() != gen) { closeQuietly(); return@Thread }
                 val c = srv.accept()
-                client = c
+                res.client = c
                 c.tcpNoDelay = true
                 // 鉴权读取设超时与长度上限，防本机误连/对端卡死导致无限挂起
                 c.soTimeout = 3000
@@ -380,8 +394,8 @@ class CaptureService : Service() {
                         Thread { closeQuietly() }.start()
                         return@post
                     }
-                    wirelessClose = { closeQuietly() }
-                    startTransportAndCapture(host, port, muteOnConnect = false, allChannel = true) { buf ->
+                    synchronized(wirelessLock) { wirelessClose = { closeQuietly() } }
+                    startTransportAndCapture(host, port, muteOnConnect = false, allChannel = true, gen = gen) { buf ->
                         readFully(ins, buf)
                     }
                 }
@@ -389,8 +403,12 @@ class CaptureService : Service() {
                 Logger.e("Service", "全通道启动失败", e)
                 closeQuietly()
                 handler.post { if (sessionGen.get() == gen) stopAll("全通道启动失败：" + (e.message ?: "")) }
+            } finally {
+                if (wirelessThread === Thread.currentThread()) wirelessThread = null
             }
-        }.start()
+        }
+        wirelessThread = t
+        t.start()
     }
 
     /** 有界读取一行（token 鉴权用）：遇换行返回内容，EOF/超长返回 null。调用前须设 soTimeout。 */
@@ -428,14 +446,15 @@ class CaptureService : Service() {
         port: Int,
         muteOnConnect: Boolean,
         allChannel: Boolean,
+        gen: Long,
         readFrame: (ByteArray) -> Int,
     ) {
         val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
         val onConnectedCb: (Long) -> Unit = { pcClockMs ->
             // 统一投递到主线程，与 stopAll 串行执行，彻底消除跨线程竞态；
-            // 停止已发起时不再二次静音/改状态，避免把刚恢复的音量又压回 0
+            // 代次失效（旧会话延迟回调）或停止已发起时不再改状态，避免误停/误静音新会话
             handler.post {
-                if (!running) return@post
+                if (sessionGen.get() != gen || !running) return@post
                 clockOffsetMs = if (pcClockMs > 0) pcClockMs - System.currentTimeMillis() else 0
                 if (pcClockMs > 0) {
                     Logger.i("Sync", "PC 墙钟 $pcClockMs，手机 ${System.currentTimeMillis()}，差值 ${clockOffsetMs}ms")
@@ -472,15 +491,15 @@ class CaptureService : Service() {
                 Logger.i("Service", "连接成功，启动 2 小时连接时限计时")
             }
         }
-        // 断线回调同样投递主线程，保证 stopAll 全部在主线程串行执行
+        // 断线回调同样投递主线程，保证 stopAll 全部在主线程串行执行；代次失效的旧会话延迟断线不得误停新会话
         val transport: AudioTransport = when (mode) {
-            MODE_DLNA -> DlnaSender(host, port, dlnaControl, dlnaRc.ifBlank { null }, displayName, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
+            MODE_DLNA -> DlnaSender(host, port, dlnaControl, dlnaRc.ifBlank { null }, displayName, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
             MODE_AIRPLAY -> if (ap2) {
-                AirPlay2Sender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
+                AirPlay2Sender(host, port, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
             } else {
-                RaopSender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
+                RaopSender(host, port, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
             }
-            else -> UdpSender(host, port, onConnectedCb) { reason -> handler.post { stopAll(reason) } }
+            else -> UdpSender(host, port, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
         }
         sender = transport
         // 必须先置 running 再启动传输：设备响应快时连接回调不能因 running 仍为 false 被丢弃
@@ -531,7 +550,7 @@ class CaptureService : Service() {
                         // 全通道采集源（ShellAudioServer/adbd）断开是确定性终止：立即停止，
                         // 否则会停留在 STREAMING 无声空转，直到 2 小时上限才退出。
                         Logger.w("Capture", "全通道采集已断开（读取返回 $n），停止会话")
-                        handler.post { if (running) stopAll("全通道采集已断开，请检查无线调试状态") }
+                        handler.post { if (sessionGen.get() == gen && running) stopAll("全通道采集已断开，请检查无线调试状态") }
                         break
                     }
                     readErrors++
@@ -615,8 +634,13 @@ class CaptureService : Service() {
         }
         // 全通道：关闭套接字与 ADB shell 流，解除采集线程的 socket 阻塞并终止 ShellAudioServer。
         // 关闭 TLS/套接字属网络操作，放后台线程执行，避免主线程 NetworkOnMainThreadException 或卡顿。
-        val wc = wirelessClose
-        wirelessClose = null
+        // 摘除与后台线程的登记同步，防交错覆盖；并 interrupt 连接线程立即中止 mDNS 等待。
+        val wc = synchronized(wirelessLock) {
+            val w = wirelessClose
+            wirelessClose = null
+            w
+        }
+        wirelessThread?.interrupt()
         if (wc != null) {
             Thread { try { wc.invoke() } catch (_: Exception) {} }.start()
         }
@@ -685,13 +709,19 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
-        stopAll("服务销毁")
+        // 仅当会话仍活跃时才收尾：正常停止后 stopAll 已写入真实原因，
+        // 此处再无条件 stopAll 会把状态覆盖成「服务销毁」，读屏永远播不到真实停止/错误原因。
+        if (running || state == CaptureState.CONNECTING) {
+            stopAll("服务销毁", finishService = false)
+        }
         volumeExecutor.shutdownNow()
         super.onDestroy()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        stopAll("任务被移除")
+        if (running || state == CaptureState.CONNECTING) {
+            stopAll("任务被移除")
+        }
         super.onTaskRemoved(rootIntent)
     }
 
@@ -786,7 +816,9 @@ class CaptureService : Service() {
         val stopIntent = Intent(this, CaptureService::class.java).setAction(ACTION_STOP)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                 (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
-        val stopPending = PendingIntent.getService(this, 2, stopIntent, flags)
+        // 用 getForegroundService：进程被后台回收后点残留通知仍能拉起服务进前台再停止，
+        // getService 会被 Android 8+ 后台启动限制静默拒绝，导致通知按钮失效。
+        val stopPending = PendingIntent.getForegroundService(this, 2, stopIntent, flags)
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("手机音频转发")
             .setContentText(text)
@@ -908,7 +940,7 @@ class CaptureService : Service() {
             R.id.btn_plus,
             PendingIntent.getForegroundService(this, 4, Intent(this, CaptureService::class.java).setAction(ACTION_VOL_UP), flags)
         )
-        val stopPending = PendingIntent.getService(
+        val stopPending = PendingIntent.getForegroundService(
             this, 2, Intent(this, CaptureService::class.java).setAction(ACTION_STOP), flags
         )
         return Notification.Builder(this, CHANNEL_ID)
