@@ -266,6 +266,8 @@ public sealed class AudioEngine
     {
         var lastReport = Environment.TickCount64;
         var lastOutputRetry = Environment.TickCount64;
+        // 静默停摆计数：状态仍报 Playing 但声卡不再读取数据的连续报告周期数
+        var zeroReadReports = 0;
         while (_running && !ct.IsCancellationRequested)
         {
             try { await Task.Delay(200, ct); }
@@ -339,6 +341,20 @@ public sealed class AudioEngine
                         $"输出 {PlaybackStateText()} 重建 {_rebuildCount}");
                     _recvGapOver40 = 0;
                     _recvMaxGapMs = 0;
+
+                    // 静默停摆自愈：PlaybackState 可能仍报 Playing，但声卡实际已不再读取数据。
+                    // 串流中缓冲有数据却连续两个报告周期（约 4 秒）零读取时，自动重建输出。
+                    if (_player != null && calls == 0 && buffer.BufferedMs > 100)
+                    {
+                        zeroReadReports++;
+                        if (zeroReadReports >= 2)
+                        {
+                            zeroReadReports = 0;
+                            Log.W("Out", "输出静默停摆：串流有数据但约 4 秒零读取，自动重建输出");
+                            RebuildOutput(buffer);
+                        }
+                    }
+                    else zeroReadReports = 0;
                 }
             }
         }
