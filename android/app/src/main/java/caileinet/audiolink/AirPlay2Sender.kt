@@ -333,10 +333,11 @@ class AirPlay2Sender(
             }
 
             // ---- 音量 ----
+            // 默认 60%，与 CaptureService.percentToDb(60)=-24dB 一致，改默认值时两处同步
             try {
                 rtsp(
                     "SET_PARAMETER",
-                    body = "volume: -15.0\r\n".toByteArray(Charsets.US_ASCII),
+                    body = "volume: -24.0\r\n".toByteArray(Charsets.US_ASCII),
                     contentType = "text/parameters"
                 )
             } catch (e: Exception) {

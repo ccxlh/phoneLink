@@ -876,8 +876,15 @@ class CaptureService : Service() {
             mode == MODE_AIRPLAY -> ap2
             else -> false
         }
-        // AirPlay 握手固定发 -15dB，对应面板 75%；其余从 100% 起
-        volumePercent = if (mode == MODE_AIRPLAY && ap2) 75 else 100
+        // AirPlay 默认 60%（ap2 握手发 -24dB 与此一致，AirPlay1 走软件增益）；
+        // PC 默认 60%（软件增益）；DLNA 读音箱真实音量，读取失败回退 50%；
+        // 无音量服务的 DLNA 设备走软件增益，从 100% 起
+        volumePercent = when {
+            mode == MODE_AIRPLAY -> 60
+            mode == MODE_PC -> 60
+            mode == MODE_DLNA && volumeReceiverControl -> 50
+            else -> 100
+        }
         volumeUserAdjusted = false
         Logger.i("Volume", "音量面板就绪 初始 $volumePercent% 接收端控制=$volumeReceiverControl")
         if (mode == MODE_DLNA && volumeReceiverControl) {
@@ -937,7 +944,7 @@ class CaptureService : Service() {
         }
     }
 
-    /** 面板百分比 → AirPlay 分贝：0=-144（静音），其余线性映射 -60..0，75%=-15dB 与握手初值一致 */
+    /** 面板百分比 → AirPlay 分贝：0=-144（静音），其余线性映射 -60..0，60%=-24dB 与握手初值一致 */
     private fun percentToDb(p: Int): Double = if (p <= 0) -144.0 else -60.0 + p * 0.6
 
     /** 16bit 小端 PCM 按百分比原地缩放（p<100 只会衰减，不会溢出） */
