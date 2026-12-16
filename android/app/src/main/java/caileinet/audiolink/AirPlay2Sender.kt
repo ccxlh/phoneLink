@@ -39,6 +39,7 @@ class AirPlay2Sender(
     private val port: Int,
     private val onConnected: (Long) -> Unit,
     private val onDisconnected: (String) -> Unit,
+    private val onMediaCommand: (String) -> Unit = {},
 ) : AudioTransport {
 
     companion object {
@@ -268,25 +269,8 @@ class AirPlay2Sender(
             Thread({ timingLoop() }, "dbao-ap2-timing").apply { isDaemon = true }.start()
 
             // ---- SETUP 流（iOS 顺序：会话 SETUP → 流 SETUP → RECORD）----
-            val stream = NSDictionary().apply {
-                put("audioFormat", NSNumber(0x40000)) // ALAC/44100/16/2
-                put("audioMode", NSString("default"))
-                put("controlPort", NSNumber(controlSocket!!.localPort))
-                put("ct", NSNumber(2))                // 2 = ALAC
-                put("isMedia", NSNumber(true))
-                put("latencyMax", NSNumber(88200))
-                put("latencyMin", NSNumber(LATENCY_SAMPLES))
-                put("shk", NSData(sharedSecret))
-                put("spf", NSNumber(FRAMES_PER_PACKET))
-                put("sr", NSNumber(SAMPLE_RATE))
-                put("type", NSNumber(96))             // 96 = 实时音频
-                put("supportsDynamicStreamID", NSNumber(false))
-                put("streamConnectionID", NSNumber(streamConnId))
-            }
-            val streamPlist = NSDictionary().apply { put("streams", NSArray(stream)) }
-            val streamBody = plistBytes(streamPlist)
             val setupStream = rtsp(
-                "SETUP", path = "/streams/1", body = streamBody,
+                "SETUP", path = "/streams/1", body = streamSetupBody(),
                 contentType = "application/x-apple-binary-plist"
             )
             if (setupStream.first != 200) {
@@ -390,6 +374,26 @@ class AirPlay2Sender(
             Logger.w("AP2", "音量设置失败：${e.message}")
             false
         }
+    }
+
+    /** 流 SETUP 请求体。 */
+    private fun streamSetupBody(): ByteArray {
+        val stream = NSDictionary().apply {
+            put("audioFormat", NSNumber(0x40000)) // ALAC/44100/16/2
+            put("audioMode", NSString("default"))
+            put("controlPort", NSNumber(controlSocket!!.localPort))
+            put("ct", NSNumber(2))                // 2 = ALAC
+            put("isMedia", NSNumber(true))
+            put("latencyMax", NSNumber(88200))
+            put("latencyMin", NSNumber(LATENCY_SAMPLES))
+            put("shk", NSData(sharedSecret))
+            put("spf", NSNumber(FRAMES_PER_PACKET))
+            put("sr", NSNumber(SAMPLE_RATE))
+            put("type", NSNumber(96))             // 96 = 实时音频
+            put("supportsDynamicStreamID", NSNumber(false))
+            put("streamConnectionID", NSNumber(streamConnId))
+        }
+        return plistBytes(NSDictionary().apply { put("streams", NSArray(stream)) })
     }
 
     private fun rtsp(
@@ -784,12 +788,28 @@ class AirPlay2Sender(
                         val headers = String(header.toByteArray(), Charsets.US_ASCII)
                         val m = Regex("Content-Length:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(headers)
                         contentLength = m?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                        var remaining = contentLength
-                        while (remaining > 0) {
-                            if (ch.readByte() < 0) return@Thread
-                            remaining--
+                        val body = ByteArray(contentLength)
+                        var off = 0
+                        while (off < contentLength) {
+                            val b = ch.readByte()
+                            if (b < 0) return@Thread
+                            body[off++] = b.toByte()
                         }
-                        Logger.i("AP2", "事件通道收到消息 头=${headers.replace("\r\n", " | ")} 体长=$contentLength")
+                        // 解码事件内容（binary plist），便于排查接收端唤醒/暂停/音量等命令
+                        val parsed = if (contentLength > 0) try { PropertyListParser.parse(body) } catch (e: Exception) { null } else null
+                        val bodyDesc = when {
+                            contentLength == 0 -> "空"
+                            parsed != null -> parsed.toXMLPropertyList()
+                            else -> "解析失败 " + body.take(128).joinToString("") { "%02x".format(it) }
+                        }
+                        Logger.i("AP2", "事件通道收到消息 头=${headers.replace("\r\n", " | ")} 体长=$contentLength 内容=$bodyDesc")
+                        // 接收端媒体遥控命令：唤醒助手发 paus/pause，助手结束发 play，交上层降音量/恢复（推流不停）
+                        if (parsed is NSDictionary &&
+                            (parsed.objectForKey("type") as? NSString)?.content == "sendMediaRemoteCommand"
+                        ) {
+                            val cmd = (parsed.objectForKey("value") as? NSString)?.content
+                            if (!cmd.isNullOrEmpty()) onMediaCommand(cmd)
+                        }
                         // 应答 200 并回显请求的 CSeq，保持通道存活（部分设备校验 CSeq）
                         val evCseq = Regex("CSeq:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(headers)?.groupValues?.get(1) ?: "0"
                         ch.write("RTSP/1.0 200 OK\r\nCSeq: $evCseq\r\nServer: PhoneAudioLink/1.0\r\n\r\n".toByteArray(Charsets.US_ASCII))

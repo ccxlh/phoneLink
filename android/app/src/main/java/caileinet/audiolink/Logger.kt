@@ -179,11 +179,34 @@ object Logger {
             )
             return try {
                 export.writeText(sb.toString())
+                copyToPublicDownloads(ctx, export)
                 export
             } catch (e: Exception) {
                 Log.w(TAG, "导出日志失败", e)
                 null
             }
+        }
+    }
+
+    /** 另存一份到公共 Download/PhoneAudioLink，便于 adb 直接 pull 排查；失败不影响分享。 */
+    private fun copyToPublicDownloads(ctx: Context, export: File) {
+        try {
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, export.name)
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(
+                    android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_DOWNLOADS + "/PhoneAudioLink"
+                )
+            }
+            val uri = ctx.contentResolver.insert(
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+            ) ?: return
+            ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                export.inputStream().use { it.copyTo(out) }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "公共副本写入失败（忽略）", e)
         }
     }
 
