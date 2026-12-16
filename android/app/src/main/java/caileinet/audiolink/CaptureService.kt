@@ -508,7 +508,7 @@ class CaptureService : Service() {
         val transport: AudioTransport = when (mode) {
             MODE_DLNA -> DlnaSender(host, port, dlnaControl, dlnaRc.ifBlank { null }, displayName, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
             MODE_AIRPLAY -> if (ap2) {
-                AirPlay2Sender(host, port, onConnectedCb, { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }) { cmd -> handler.post { handleMediaRemoteCommand(cmd) } }
+                AirPlay2Sender(host, port, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
             } else {
                 RaopSender(host, port, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
             }
@@ -622,54 +622,6 @@ class CaptureService : Service() {
         Logger.w("Volume", "检测到音量被改到 $current，已压回 0")
     }
 
-    /** 接收端助手期间是否已把音量 duck 到低位；保存原音量供恢复。推流始终不停。 */
-    private var remoteDucked = false
-    private var remoteSavedVolume = 60
-    private val remoteRestore = Runnable {
-        if (running && remoteDucked) {
-            Logger.i("Service", "30 秒到，恢复音量到 $remoteSavedVolume%")
-            restoreRemoteVolume()
-        }
-    }
-
-    /**
-     * 接收端（AirPlay2 音箱）媒体遥控命令：唤醒助手时把音量降到 10% 但继续推流（不停流、不暂停手机），
-     * 助手结束（play）或 30 秒后恢复原音量。推流不中断，避免接收端渲染器卡死。
-     */
-    private fun handleMediaRemoteCommand(cmd: String) {
-        if (!running) return
-        when (cmd.lowercase()) {
-            "paus", "pause" -> {
-                if (!remoteDucked) {
-                    remoteSavedVolume = volumePercent
-                    remoteDucked = true
-                }
-                applyRemoteVolumeDb(percentToDb(10))
-                handler.removeCallbacks(remoteRestore)
-                handler.postDelayed(remoteRestore, 30_000)
-                Logger.i("Service", "接收端媒体命令 $cmd → 音量降到 10% 继续推流，30 秒后恢复")
-            }
-            "play" -> {
-                handler.removeCallbacks(remoteRestore)
-                Logger.i("Service", "接收端媒体命令 play → 恢复音量")
-                restoreRemoteVolume()
-            }
-        }
-    }
-
-    /** 恢复 duck 前的原音量。 */
-    private fun restoreRemoteVolume() {
-        if (!remoteDucked) return
-        remoteDucked = false
-        applyRemoteVolumeDb(percentToDb(remoteSavedVolume))
-    }
-
-    /** 后台调整接收端音量（不改面板 volumePercent，duck 为临时态）。 */
-    private fun applyRemoteVolumeDb(db: Double) {
-        val s = sender as? AirPlay2Sender ?: return
-        volumeExecutor.execute { try { s.setVolumeDb(db) } catch (_: Exception) {} }
-    }
-
     private fun stopAll(reason: String, finishService: Boolean = true) {
         // 原子守卫：主线程与传输线程可能同时触发停止，避免双重释放
         if (!stopGuard.compareAndSet(false, true)) return
@@ -682,8 +634,6 @@ class CaptureService : Service() {
 
         handler.removeCallbacks(heartbeatTask)
         handler.removeCallbacks(sessionTimeoutTask)
-        handler.removeCallbacks(remoteRestore)
-        remoteDucked = false
         muteRetryActive = false
         handler.removeCallbacks(muteRetryTask)
         stopVolumeGuard()

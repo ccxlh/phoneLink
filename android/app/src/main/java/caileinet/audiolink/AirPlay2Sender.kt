@@ -39,7 +39,6 @@ class AirPlay2Sender(
     private val port: Int,
     private val onConnected: (Long) -> Unit,
     private val onDisconnected: (String) -> Unit,
-    private val onMediaCommand: (String) -> Unit = {},
 ) : AudioTransport {
 
     companion object {
@@ -803,13 +802,6 @@ class AirPlay2Sender(
                             else -> "解析失败 " + body.take(128).joinToString("") { "%02x".format(it) }
                         }
                         Logger.i("AP2", "事件通道收到消息 头=${headers.replace("\r\n", " | ")} 体长=$contentLength 内容=$bodyDesc")
-                        // 接收端媒体遥控命令：唤醒助手发 paus/pause，助手结束发 play，交上层降音量/恢复（推流不停）
-                        if (parsed is NSDictionary &&
-                            (parsed.objectForKey("type") as? NSString)?.content == "sendMediaRemoteCommand"
-                        ) {
-                            val cmd = (parsed.objectForKey("value") as? NSString)?.content
-                            if (!cmd.isNullOrEmpty()) onMediaCommand(cmd)
-                        }
                         // 应答 200 并回显请求的 CSeq，保持通道存活（部分设备校验 CSeq）
                         val evCseq = Regex("CSeq:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(headers)?.groupValues?.get(1) ?: "0"
                         ch.write("RTSP/1.0 200 OK\r\nCSeq: $evCseq\r\nServer: PhoneAudioLink/1.0\r\n\r\n".toByteArray(Charsets.US_ASCII))
