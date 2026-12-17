@@ -39,6 +39,8 @@ class AirPlay2Sender(
     private val port: Int,
     private val onConnected: (Long) -> Unit,
     private val onDisconnected: (String) -> Unit,
+    /** 接收端经事件通道下发的媒体命令（paus/play/dvlc）；上层据此触发静默重连恢复出声。默认不处理。 */
+    private val onMediaCommand: ((String) -> Unit)? = null,
 ) : AudioTransport {
 
     companion object {
@@ -807,6 +809,14 @@ class AirPlay2Sender(
                             else -> "解析失败 " + body.take(128).joinToString("") { "%02x".format(it) }
                         }
                         Logger.i("AP2", "事件通道收到消息 头=${headers.replace("\r\n", " | ")} 体长=$contentLength 内容=$bodyDesc")
+                        // 提取媒体命令（paus/play/dvlc）交上层处理；本类不做任何暂停/降音量/门控
+                        if (parsed is com.dd.plist.NSDictionary) {
+                            val type = (parsed.objectForKey("type") as? com.dd.plist.NSString)?.content
+                            if (type == "sendMediaRemoteCommand") {
+                                val value = (parsed.objectForKey("value") as? com.dd.plist.NSString)?.content
+                                if (value != null) onMediaCommand?.invoke(value)
+                            }
+                        }
                         // 应答 200 并回显请求的 CSeq，保持通道存活（部分设备校验 CSeq）
                         val evCseq = Regex("CSeq:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(headers)?.groupValues?.get(1) ?: "0"
                         ch.write("RTSP/1.0 200 OK\r\nCSeq: $evCseq\r\nServer: PhoneAudioLink/1.0\r\n\r\n".toByteArray(Charsets.US_ASCII))

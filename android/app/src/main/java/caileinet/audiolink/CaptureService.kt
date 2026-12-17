@@ -58,11 +58,18 @@ class CaptureService : Service() {
         const val ACTION_STOP = "caileinet.audiolink.STOP"
         const val ACTION_VOL_UP = "caileinet.audiolink.VOL_UP"
         const val ACTION_VOL_DOWN = "caileinet.audiolink.VOL_DOWN"
+        const val ACTION_RESTORE = "caileinet.audiolink.RESTORE"
         const val EXTRA_STOP_REASON = "stopReason"
         const val CHANNEL_ID = "capture"
         const val NOTIF_ID = 1001
         /** 每次连接时限：2 小时，到时先恢复音量再断开并释放防锁屏 */
         const val SESSION_LIMIT_MS = 2L * 60 * 60 * 1000
+        /** 源电平诊断开关：每 2s 在采集统计里附源峰值/RMS，用于区分手机停（峰值 0）与音箱停（源正常） */
+        const val DIAG_SOURCE_LEVEL = true
+        /** paus 后等待 play 的兜底重连延时（实测 paus→play 约 22~33s，留 40s） */
+        const val PAUS_FALLBACK_MS = 40_000L
+        /** 静默重连握手看门狗：超时释放守卫，避免卡死 */
+        const val RECONNECT_WATCHDOG_MS = 8_000L
 
         @Volatile var state: CaptureState = CaptureState.IDLE
             private set
@@ -92,7 +99,7 @@ class CaptureService : Service() {
 
     private var projection: MediaProjection? = null
     private var record: AudioRecord? = null
-    private var sender: AudioTransport? = null
+    @Volatile private var sender: AudioTransport? = null
     private var captureThread: Thread? = null
     private var mode = MODE_PC
     private var targetName = ""
@@ -126,6 +133,18 @@ class CaptureService : Service() {
     private val wirelessLock = Any()
     /** 全通道连接后台线程：停止时 interrupt 立即中止 mDNS 等待，不必白等超时 */
     @Volatile private var wirelessThread: Thread? = null
+
+    // ---- 静默整段重连：AirPlay2 小爱唤醒后音箱渲染器卡死，彻底重连恢复出声 ----
+    /** 重连参数：连接时记录，恢复出声时新建 Sender 复用同一目标 */
+    private var connHost = ""
+    private var connPort = Protocol.PORT
+    private var connAllChannel = false
+    /** 重连串行守卫：同一时刻只允许一次重连，避免叠加 */
+    private val reconnectGuard = AtomicBoolean(false)
+    /** 重连代次：停止/新重连递增，使旧重连线程的延迟动作失效 */
+    private val reconnectGen = AtomicLong(0)
+    /** paus 后等待 play 的兜底重连任务（play 到达即取消并立即重连） */
+    private var pausFallbackTask: Runnable? = null
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
@@ -217,6 +236,18 @@ class CaptureService : Service() {
             return START_NOT_STICKY
         }
 
+        // 通知栏「恢复出声」按钮：AirPlay2 小爱唤醒后音箱卡死无声时，手动触发静默重连
+        if (intent?.action == ACTION_RESTORE) {
+            if (running && state == CaptureState.STREAMING) {
+                silentReconnect("手动恢复出声")
+            } else if (state == CaptureState.IDLE || state == CaptureState.STOPPED) {
+                startForegroundCompat("未在串流", allChannel = true)
+                stopForegroundCompat()
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+
         val allChannel = intent?.getBooleanExtra(EXTRA_ALL_CHANNEL, false) ?: false
         if (intent == null || (!allChannel && !intent.hasExtra(EXTRA_RESULT_DATA))) {
             Logger.w("Service", "启动缺少投影令牌，恢复音量后退出")
@@ -247,6 +278,10 @@ class CaptureService : Service() {
         dlnaControl = intent.getStringExtra(EXTRA_DLNA_CONTROL) ?: ""
         dlnaRc = intent.getStringExtra(EXTRA_DLNA_RC) ?: ""
         ap2 = intent.getBooleanExtra(EXTRA_AP2, false)
+        // 记录重连参数：恢复出声时新建 Sender 复用同一目标/通道模式
+        connHost = host
+        connPort = port
+        connAllChannel = allChannel
         val displayName = if (mode == MODE_PC) host else targetName.ifBlank { host }
 
         startForegroundCompat("正在连接 $displayName", allChannel)
@@ -508,7 +543,11 @@ class CaptureService : Service() {
         val transport: AudioTransport = when (mode) {
             MODE_DLNA -> DlnaSender(host, port, dlnaControl, dlnaRc.ifBlank { null }, displayName, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
             MODE_AIRPLAY -> if (ap2) {
-                AirPlay2Sender(host, port, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
+                AirPlay2Sender(
+                    host, port, onConnectedCb,
+                    { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } },
+                    { cmd -> handleMediaCommand(cmd, gen) },
+                )
             } else {
                 RaopSender(host, port, onConnectedCb) { reason -> handler.post { if (sessionGen.get() == gen) stopAll(reason) } }
             }
@@ -527,6 +566,9 @@ class CaptureService : Service() {
             var gapOver20 = 0
             var readsInWindow = 0
             var lastReportMs = SystemClock.elapsedRealtime()
+            var winPeak = 0
+            var winSqSum = 0L
+            var winSamples = 0L
             while (running) {
                 val n = try {
                     readFrame(buf)
@@ -543,19 +585,37 @@ class CaptureService : Service() {
                     }
                     lastReadMs = nowMs
                     readsInWindow++
+                    // 源电平诊断（缩放前测量）：峰值 0=手机播放器被停，RMS 偏低=被焦点压低，正常 7000~10000
+                    if (DIAG_SOURCE_LEVEL) {
+                        var i = 0
+                        while (i + 1 < n) {
+                            val s = (buf[i].toInt() and 0xFF) or (buf[i + 1].toInt() shl 8)
+                            val a = if (s < 0) -s else s
+                            if (a > winPeak) winPeak = a
+                            winSqSum += s.toLong() * s
+                            winSamples++
+                            i += 2
+                        }
+                    }
                     // 软件音量：接收端不支持音量服务时（PC/旧RAOP/无RenderingControl的DLNA），按比例缩放 PCM
                     val p = volumePercent
                     if (!volumeReceiverControl && p < 100) applyGain(buf, n, p)
-                    transport.sendAudio(buf, n)
+                    // 读 volatile sender：静默重连期间指向新 Sender，握手完成前 sendAudio 自动丢弃
+                    sender?.sendAudio(buf, n)
                     readErrors = 0
                     if (nowMs - lastReportMs >= 2000) {
+                        val rms = if (winSamples > 0) kotlin.math.sqrt(winSqSum.toDouble() / winSamples).toInt() else 0
+                        val levelSuffix = if (DIAG_SOURCE_LEVEL) " 源峰值 $winPeak RMS $rms" else ""
                         Logger.i(
                             "Capture",
-                            "读取 ${readsInWindow} 次/2s 间隔超20ms ${gapOver20} 次 最大间隔 ${maxReadGapMs}ms"
+                            "读取 ${readsInWindow} 次/2s 间隔超20ms ${gapOver20} 次 最大间隔 ${maxReadGapMs}ms$levelSuffix"
                         )
                         readsInWindow = 0
                         gapOver20 = 0
                         maxReadGapMs = 0
+                        winPeak = 0
+                        winSqSum = 0
+                        winSamples = 0
                         lastReportMs = nowMs
                     }
                 } else if (n < 0) {
@@ -579,6 +639,121 @@ class CaptureService : Service() {
             }
         }, "dbao-capture").apply { priority = Thread.MAX_PRIORITY }
         captureThread?.start()
+    }
+
+    /**
+     * 接收端媒体命令处理（仅 AirPlay2）：小爱唤醒时音箱把渲染器静音/挂起并发 paus，说完发 play，
+     * 但渲染器常卡死不恢复出声（会话内 re-RECORD/re-SETUP 均救不活）。策略：收到 play 即静默整段重连，
+     * paus 后超时未收到 play 也兜底重连。不暂停手机音乐、不动音箱音量、不降 PCM。
+     */
+    private fun handleMediaCommand(cmd: String, gen: Long) {
+        handler.post {
+            if (sessionGen.get() != gen || !running || state != CaptureState.STREAMING) return@post
+            if (mode != MODE_AIRPLAY || !ap2 || connAllChannel) return@post
+            when (cmd) {
+                "paus" -> {
+                    Logger.i("Service", "接收端命令 paus（小爱唤醒），等待 play 或超时后静默重连恢复出声")
+                    pausFallbackTask?.let { handler.removeCallbacks(it) }
+                    val t = Runnable { silentReconnect("paus 超时未收到 play") }
+                    pausFallbackTask = t
+                    handler.postDelayed(t, PAUS_FALLBACK_MS)
+                }
+                "play" -> {
+                    Logger.i("Service", "接收端命令 play（小爱说完），触发静默重连恢复出声")
+                    pausFallbackTask?.let { handler.removeCallbacks(it) }
+                    pausFallbackTask = null
+                    silentReconnect("收到 play")
+                }
+                // dvlc 等音量通知忽略
+            }
+        }
+    }
+
+    /**
+     * 静默整段重连：彻底关闭旧 Sender（RTSP+事件 TCP+UDP）强制音箱释放卡死的渲染器，延迟 400ms 后
+     * 用已存 host:port 新建 Sender 走 transient 握手。采集线程/投影/无线调试全程不断，约 0.3~0.5s 恢复出声。
+     * 与失败的会话内 re-SETUP（复用旧会话被 400 拒）本质不同：新实例=新会话=新 streamConnId/新 socket。
+     */
+    private fun silentReconnect(trigger: String) {
+        if (mode != MODE_AIRPLAY || !ap2 || connAllChannel) return
+        if (!running || state != CaptureState.STREAMING) return
+        if (!reconnectGuard.compareAndSet(false, true)) return
+        val gen = sessionGen.get()
+        val myGen = reconnectGen.incrementAndGet()
+        val displayName = targetName.ifBlank { connHost }
+        Logger.i("Service", "静默重连开始（$trigger），目标 $displayName(${connHost}:${connPort})")
+        status = "正在恢复出声…"
+        updateNotification("$status，$muteStatus")
+        // 看门狗：握手卡死时超时释放守卫并复位状态，避免永久卡在「正在恢复出声」
+        val watchdog = Runnable {
+            if (reconnectGen.get() == myGen && reconnectGuard.get()) {
+                reconnectGuard.set(false)
+                Logger.w("Service", "静默重连超时，释放守卫")
+                if (sessionGen.get() == gen && running && state == CaptureState.STREAMING) {
+                    status = "已连接 $displayName"
+                    updateNotification("$status，$muteStatus")
+                }
+            }
+        }
+        handler.postDelayed(watchdog, RECONNECT_WATCHDOG_MS)
+        Thread {
+            try {
+                try { sender?.stop() } catch (_: Exception) {}
+                Thread.sleep(400)
+                if (sessionGen.get() != gen || !running || reconnectGen.get() != myGen) {
+                    handler.removeCallbacks(watchdog)
+                    if (reconnectGen.get() == myGen) reconnectGuard.set(false)
+                    return@Thread
+                }
+                val newSender = AirPlay2Sender(
+                    connHost, connPort,
+                    { _ ->
+                        handler.post {
+                            handler.removeCallbacks(watchdog)
+                            if (reconnectGen.get() == myGen) reconnectGuard.set(false)
+                            if (sessionGen.get() != gen || !running) return@post
+                            state = CaptureState.STREAMING
+                            status = "已连接 $displayName（已恢复出声）"
+                            // 新握手默认 60%，回设用户当前面板音量，保持重连前后一致
+                            if (volumeReceiverControl) {
+                                val s = sender
+                                val p = volumePercent
+                                try {
+                                    volumeExecutor.execute {
+                                        try { (s as? AirPlay2Sender)?.setVolumeDb(percentToDb(p)) } catch (_: Exception) {}
+                                    }
+                                } catch (_: java.util.concurrent.RejectedExecutionException) {}
+                            }
+                            updateNotification("$status，$muteStatus")
+                            Logger.i("Service", "静默重连成功，恢复出声")
+                        }
+                    },
+                    { reason ->
+                        handler.post {
+                            handler.removeCallbacks(watchdog)
+                            if (reconnectGen.get() == myGen) reconnectGuard.set(false)
+                            if (sessionGen.get() == gen && running) {
+                                Logger.w("Service", "静默重连失败：$reason")
+                                stopAll("恢复出声失败：$reason")
+                            }
+                        }
+                    },
+                    { cmd -> handleMediaCommand(cmd, gen) },
+                )
+                sender = newSender
+                newSender.start()
+            } catch (e: Exception) {
+                handler.removeCallbacks(watchdog)
+                if (reconnectGen.get() == myGen) reconnectGuard.set(false)
+                Logger.w("Service", "静默重连异常：${e.message}")
+                handler.post {
+                    if (sessionGen.get() == gen && running && state == CaptureState.STREAMING) {
+                        status = "已连接 $displayName"
+                        updateNotification("$status，$muteStatus")
+                    }
+                }
+            }
+        }.start()
     }
 
     /** 连接期间守护媒体音量：被外部改回非零就立即压回 0。 */
@@ -629,6 +804,11 @@ class CaptureService : Service() {
         allChannelActive = false
         // 递增代次：使上一会话残留的后台异步回调失效，不再回写状态或顶掉新会话
         sessionGen.incrementAndGet()
+        // 复位静默重连：使旧重连线程/看门狗失效，取消 paus 兜底任务
+        reconnectGen.incrementAndGet()
+        reconnectGuard.set(false)
+        pausFallbackTask?.let { handler.removeCallbacks(it) }
+        pausFallbackTask = null
 
         Logger.i("Service", "停止：$reason")
 
@@ -991,7 +1171,7 @@ class CaptureService : Service() {
         val stopPending = PendingIntent.getForegroundService(
             this, 2, Intent(this, CaptureService::class.java).setAction(ACTION_STOP), flags
         )
-        return Notification.Builder(this, CHANNEL_ID)
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("手机音频转发")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_media_play)
@@ -1002,8 +1182,14 @@ class CaptureService : Service() {
             .setStyle(Notification.DecoratedCustomViewStyle())
             .setCustomContentView(views)
             .setCustomBigContentView(views)
-            .addAction(Notification.Action.Builder(null, "停止", stopPending).build())
-            .build()
+        // AirPlay2 专属：小爱唤醒后音箱可能卡死无声，提供一键恢复出声（静默重连），读屏可聚焦
+        if (mode == MODE_AIRPLAY && ap2) {
+            val restorePending = PendingIntent.getForegroundService(
+                this, 5, Intent(this, CaptureService::class.java).setAction(ACTION_RESTORE), flags
+            )
+            builder.addAction(Notification.Action.Builder(null, "恢复出声", restorePending).build())
+        }
+        return builder.addAction(Notification.Action.Builder(null, "停止", stopPending).build()).build()
     }
 
     private fun stopForegroundCompat() {
