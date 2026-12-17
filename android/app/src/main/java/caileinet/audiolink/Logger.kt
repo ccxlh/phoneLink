@@ -158,7 +158,8 @@ object Logger {
      * 导出文件由 cleanupOldExports 在超过保护期后清理。
      */
     fun prepareShareFile(ctx: Context): File? {
-        synchronized(lock) {
+        // 锁内只做本地快照与导出文件写入（快），MediaStore IPC/磁盘拷贝移到锁外，避免阻塞采集/网络线程日志
+        val export: File? = synchronized(lock) {
             val files = logDir(ctx)
                 .listFiles { f -> f.isFile && f.name.startsWith("session-") && f.name.endsWith(".log") }
                 ?.sortedBy { it.name }
@@ -173,19 +174,20 @@ object Logger {
                 }
                 sb.append('\n')
             }
-            val export = File(
+            val e = File(
                 logDir(ctx),
                 "log-export-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date()) + ".txt"
             )
-            return try {
-                export.writeText(sb.toString())
-                copyToPublicDownloads(ctx, export)
-                export
-            } catch (e: Exception) {
-                Log.w(TAG, "导出日志失败", e)
+            try {
+                e.writeText(sb.toString())
+                e
+            } catch (ex: Exception) {
+                Log.w(TAG, "导出日志失败", ex)
                 null
             }
         }
+        if (export != null) copyToPublicDownloads(ctx, export)
+        return export
     }
 
     /** 另存一份到公共 Download/PhoneAudioLink，便于 adb 直接 pull 排查；失败不影响分享。 */
@@ -205,8 +207,39 @@ object Logger {
             ctx.contentResolver.openOutputStream(uri)?.use { out ->
                 export.inputStream().use { it.copyTo(out) }
             }
+            prunePublicDownloads(ctx)
         } catch (e: Exception) {
             Log.w(TAG, "公共副本写入失败（忽略）", e)
+        }
+    }
+
+    /**
+     * 公共 Download/PhoneAudioLink 仅保留最新 5 份本应用导出副本，避免长期堆积。
+     * 严格限定 RELATIVE_PATH 与 log-export- 前缀，只删本应用生成的调试副本；保留时间戳命名以兼容 adb 取最新日志。
+     */
+    private fun prunePublicDownloads(ctx: Context) {
+        try {
+            val resolver = ctx.contentResolver
+            val collection = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val relPath = android.os.Environment.DIRECTORY_DOWNLOADS + "/PhoneAudioLink/"
+            val ids = ArrayList<Long>()
+            resolver.query(
+                collection,
+                arrayOf(android.provider.MediaStore.Downloads._ID),
+                "${android.provider.MediaStore.Downloads.RELATIVE_PATH}=? AND ${android.provider.MediaStore.Downloads.DISPLAY_NAME} LIKE ?",
+                arrayOf(relPath, "log-export-%"),
+                "${android.provider.MediaStore.Downloads.DATE_MODIFIED} DESC"
+            )?.use { c ->
+                val idIdx = c.getColumnIndexOrThrow(android.provider.MediaStore.Downloads._ID)
+                while (c.moveToNext()) ids.add(c.getLong(idIdx))
+            }
+            ids.drop(5).forEach { id ->
+                try {
+                    resolver.delete(android.content.ContentUris.withAppendedId(collection, id), null, null)
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 

@@ -890,15 +890,21 @@ class CaptureService : Service() {
         if (mode == MODE_DLNA && volumeReceiverControl) {
             // 读音箱真实音量作为初始值（网络操作放后台线程）
             val s = sender
-            volumeExecutor.execute {
-                val v = try { (s as? DlnaSender)?.getVolume() } catch (_: Exception) { null }
-                if (v != null) handler.post {
-                    if (running && state == CaptureState.STREAMING && !volumeUserAdjusted) {
-                        volumePercent = v.coerceIn(0, 100)
-                        updateNotification("$status，$muteStatus")
-                        Logger.i("Volume", "读到音箱当前音量 $volumePercent%")
+            val gen = sessionGen.get()
+            try {
+                volumeExecutor.execute {
+                    if (sessionGen.get() != gen) return@execute
+                    val v = try { (s as? DlnaSender)?.getVolume() } catch (_: Exception) { null }
+                    if (v != null) handler.post {
+                        if (sessionGen.get() == gen && running && state == CaptureState.STREAMING && !volumeUserAdjusted) {
+                            volumePercent = v.coerceIn(0, 100)
+                            updateNotification("$status，$muteStatus")
+                            Logger.i("Volume", "读到音箱当前音量 $volumePercent%")
+                        }
                     }
                 }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                // 线程池已关闭：跳过初始音量读取，保留回退默认值
             }
         }
     }
@@ -920,27 +926,35 @@ class CaptureService : Service() {
     }
 
     private fun applyVolume(new: Int, old: Int) {
+        // 断线瞬间（0–400ms 刷新窗口内）操作可能复活已移除的常驻通知或撞上已关闭的线程池，先做状态守卫
+        if (!running || state != CaptureState.STREAMING) return
         volumeUserAdjusted = true
         volumePercent = new
         updateNotification("$status，$muteStatus")
         Logger.i("Volume", "面板音量 $old → $new（接收端控制=$volumeReceiverControl）")
         if (!volumeReceiverControl) return // 软件增益在采集循环即时生效
         val s = sender
-        volumeExecutor.execute {
-            val ok = try {
-                when (s) {
-                    is DlnaSender -> s.setVolume(new)
-                    is AirPlay2Sender -> s.setVolumeDb(percentToDb(new))
-                    else -> true
+        val gen = sessionGen.get()
+        try {
+            volumeExecutor.execute {
+                if (sessionGen.get() != gen) return@execute // 跨会话不覆盖新连接音量
+                val ok = try {
+                    when (s) {
+                        is DlnaSender -> s.setVolume(new)
+                        is AirPlay2Sender -> s.setVolumeDb(percentToDb(new))
+                        else -> true
+                    }
+                } catch (_: Exception) { false }
+                if (!ok) handler.post {
+                    if (sessionGen.get() == gen && running && volumePercent == new) {
+                        volumePercent = old
+                        updateNotification("$status，$muteStatus")
+                    }
+                    Logger.w("Volume", "接收端音量设置失败，面板回退 $old%")
                 }
-            } catch (_: Exception) { false }
-            if (!ok) handler.post {
-                if (running && volumePercent == new) {
-                    volumePercent = old
-                    updateNotification("$status，$muteStatus")
-                }
-                Logger.w("Volume", "接收端音量设置失败，面板回退 $old%")
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // 服务正在销毁、线程池已 shutdownNow：忽略本次音量提交，避免主线程崩溃
         }
     }
 

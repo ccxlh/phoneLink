@@ -68,6 +68,10 @@ class MainActivity : Activity() {
     private lateinit var volPlus: Button
     private lateinit var volLabel: TextView
     private var volumeSeekTracking = false
+    // 读屏手势/键盘方向键调音量只回调 onProgressChanged（不触发 onStopTrackingTouch），
+    // 接收端控制须在此防抖提交；lastVolumeUserTs 供刷新时短暂不回弹进度条
+    private var volumeCommitRunnable: Runnable? = null
+    private var lastVolumeUserTs = 0L
     private var announceToggle = false
     private var foundHost: String? = null
     private var foundPort = Protocol.PORT
@@ -113,7 +117,8 @@ class MainActivity : Activity() {
             volMinus.isEnabled = volActive
             volPlus.isEnabled = volActive
             volSeek.isEnabled = volActive
-            if (!volumeSeekTracking) {
+            // 手指拖动中、或刚做过读屏/键盘调节（600ms 内，含防抖提交窗口）不反向覆盖，避免回弹
+            if (!volumeSeekTracking && System.currentTimeMillis() - lastVolumeUserTs > 600) {
                 val p = CaptureService.currentVolumePercent()
                 if (volSeek.progress != p) volSeek.progress = p
                 volLabel.text = if (volActive) "音量 $p%" else "音量（连接后可调）"
@@ -291,12 +296,28 @@ class MainActivity : Activity() {
                 override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
                     volLabel.text = "音量 $p%"
-                    // 软件增益即时生效；接收端控制（DLNA/AirPlay2）拖动中只预览，松手再提交，避免网络命令刷屏
-                    if (!CaptureService.isVolumeReceiverControl()) CaptureService.setVolumePercent(p)
+                    lastVolumeUserTs = System.currentTimeMillis()
+                    if (!CaptureService.isVolumeReceiverControl()) {
+                        // 软件增益即时生效
+                        CaptureService.setVolumePercent(p)
+                    } else if (!volumeSeekTracking) {
+                        // 读屏手势/键盘方向键：只回调本方法、不触发 onStopTrackingTouch，须在此提交；
+                        // 150ms 防抖避免连续滑动刷屏网络命令
+                        volumeCommitRunnable?.let { handler.removeCallbacks(it) }
+                        val r = Runnable { CaptureService.setVolumePercent(p) }
+                        volumeCommitRunnable = r
+                        handler.postDelayed(r, 150)
+                    }
+                    // 手指拖动中（volumeSeekTracking）的接收端控制：仅预览，松手 onStopTrackingTouch 提交
                 }
-                override fun onStartTrackingTouch(sb: SeekBar) { volumeSeekTracking = true }
+                override fun onStartTrackingTouch(sb: SeekBar) {
+                    volumeSeekTracking = true
+                    volumeCommitRunnable?.let { handler.removeCallbacks(it) }
+                }
                 override fun onStopTrackingTouch(sb: SeekBar) {
                     volumeSeekTracking = false
+                    volumeCommitRunnable?.let { handler.removeCallbacks(it) }
+                    lastVolumeUserTs = System.currentTimeMillis()
                     CaptureService.setVolumePercent(sb.progress)
                 }
             })

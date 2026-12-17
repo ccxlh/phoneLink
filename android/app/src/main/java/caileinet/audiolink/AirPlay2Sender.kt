@@ -787,6 +787,11 @@ class AirPlay2Sender(
                         val headers = String(header.toByteArray(), Charsets.US_ASCII)
                         val m = Regex("Content-Length:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(headers)
                         contentLength = m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                        // 事件体设上限，异常超大 Content-Length 直接丢弃并结束事件通道，避免 OutOfMemoryError
+                        if (contentLength < 0 || contentLength > 256 * 1024) {
+                            Logger.w("AP2", "事件体长度异常（$contentLength 字节），丢弃并结束事件通道")
+                            return@Thread
+                        }
                         val body = ByteArray(contentLength)
                         var off = 0
                         while (off < contentLength) {
