@@ -34,6 +34,16 @@
             </intent-filter>
         </activity>
 
+        <!-- 前台弹框恢复音量：后台 setStreamVolume 被拒时把进程带回前台，恢复后自行关闭。
+             独立任务栈 + 不进最近任务，关闭后回到用户原界面 -->
+        <activity
+            android:name=".VolumeRestoreActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".CaptureService"
             android:exported="false"

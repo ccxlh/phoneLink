@@ -105,6 +105,9 @@ class VolumeRecoveryService : Service() {
             AlarmScheduler.cancel(this)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+        } else {
+            // 后台写入被系统拒绝（如 OPPO）：拉起前台弹框恢复；锁屏中/冷却期内自动跳过，不影响定时重试
+            VolumeRestoreActivity.launch(this, reason)
         }
     }
 

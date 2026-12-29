@@ -887,6 +887,9 @@ class CaptureService : Service() {
 
         if (finishService) {
             if (VolumeGuard.isMuted(this)) {
+                // 后台 setStreamVolume 可能被系统拒绝（如 OPPO）：先前台弹框恢复（已有悬浮窗/后台弹出权限），
+                // 弹框失败/锁屏中仍由下面的独立恢复服务兜底
+                VolumeRestoreActivity.launch(this, reason)
                 // 投影已结束，mediaProjection 前台服务会被系统回收，无法继续监听解锁。
                 // 交给独立的 specialUse 恢复服务（START_STICKY）在解锁后恢复残留静音。
                 Logger.w("Service", "音量尚未恢复，交由独立恢复服务在解锁后恢复")
